@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iOS Switch (KernelSU)</title>
+<style>
+:root { --bg:#f4f4f6; --card:#fff; --fg:#111; --mute:#666; --acc:#d71921; --ok:#1a7f37; --line:#ddd; }
+@media (prefers-color-scheme: dark) { :root { --bg:#000; --card:#141414; --fg:#eee; --mute:#999; --line:#2a2a2a; } }
+* { box-sizing:border-box; }
+body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:16px/1.4 system-ui, sans-serif; }
+h1 { font-size:22px; margin:8px 0 4px; }
+.badge { font-size:12px; color:var(--acc); font-weight:600; margin-bottom:14px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px; margin-bottom:12px; }
+.big { font-size:18px; font-weight:600; }
+.mute { color:var(--mute); font-size:14px; }
+button { width:100%; padding:14px; margin-top:8px; border:0; border-radius:12px; font-size:16px; background:var(--fg); color:var(--bg); }
+button:disabled { opacity:.5; }
+button.small { width:auto; padding:8px 12px; margin:0; font-size:14px; flex:none; }
+button.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); }
+pre { white-space:pre-wrap; word-break:break-word; font-size:12px; color:var(--mute); margin:0; }
+code { font-size:13px; }
+.row { display:flex; align-items:center; gap:8px; padding:8px 0; border-top:1px solid var(--line); }
+.row:first-child { border-top:0; }
+.row .name { flex:1; min-width:0; word-break:break-all; font-size:14px; }
+.row .size { color:var(--mute); font-size:13px; white-space:nowrap; }
+.sub { font-weight:600; font-size:15px; margin:14px 0 4px; }
+.ok { color:var(--ok); } .err { color:var(--acc); }
+.bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin-top:8px; display:none; }
+.bar > div { height:100%; width:0; background:var(--fg); }
+input[type=file] { display:none; }
+</style>
+</head>
+<body>
+<h1>iOS Switch</h1>
+<div class="badge">ТОЛЬКО ДЛЯ KERNELSU / SukiSU · Nothing Phone 3a (SM7635)</div>
+
+<div class="card">
+  <div class="big">Запуск iOS</div>
+  <div class="mute" id="hint">Проверяю…</div>
+  <button id="ios" disabled>Перезагрузить в iOS</button>
+</div>
+
+<div class="card">
+  <div class="big">Приложения iOS (.ipa)</div>
+  <div class="mute" id="ipainfo">Проверяю ящик…</div>
+  <div class="sub">В очереди (поставятся при следующем запуске iOS)</div>
+  <div id="queue" class="mute">—</div>
+  <div class="sub">.ipa в «Загрузках»</div>
+  <div id="dls" class="mute">—</div>
+  <button id="pick" class="ghost" type="button">Выбрать .ipa с телефона…</button>
+  <input type="file" id="file" accept=".ipa,application/octet-stream">
+  <div class="bar" id="bar"><div></div></div>
+  <div class="mute" id="upmsg"></div>
+  <div class="sub">Последняя установка</div>
+  <pre id="last">—</pre>
+  <div class="mute" style="margin-top:8px">Нужна расшифрованная .ipa (из App Store зашифрованы и не запустятся). Подпись подходит любая, в том числе ad-hoc. Приложение ставится в /Applications; системные приложения с тем же именем не заменяются.</div>
+</div>
+
+<div class="card">
+  <div class="big">Дуалбут</div>
+  <div class="mute">Универсальный установщик: берёт ваш текущий <code>boot_&lt;слот&gt;</code> (после проверенного бэкапа в <code>/data/adb/ios_switch</code>), вшивает <code>shim + ядро Android + iOS</code> и реальные экстенты <code>/data/volcano/iosroot.img</code>, затем правит AVB. Обычная загрузка остаётся Android, удаление модуля возвращает сохранённый boot.</div>
+  <button id="inst" disabled>Установить дуалбут</button>
+  <button id="rest" disabled>Вернуть сохранённый boot</button>
+  <button id="fb">Перезагрузить в fastboot (запуск с ПК)</button>
+</div>
+
+<div class="card">
+  <div class="mute" id="info">Загрузка…</div>
+</div>
+
+<div class="card"><pre id="log"></pre></div>
+
+<script>
+const SH = 'sh /data/adb/modules/ios_switch/common.sh';
+const IPA = 'sh /data/adb/modules/ios_switch/ipa.sh';
+let cb = 0, busy = false;
+function exec(cmd) {
+  return new Promise((resolve) => {
+    if (typeof ksu === 'undefined') { resolve({ errno: 1, stdout: '', stderr: 'нет KernelSU WebUI API' }); return; }
+    const name = 'cb' + (++cb) + '_' + Date.now();
+    window[name] = (errno, stdout, stderr) => { delete window[name]; resolve({ errno, stdout, stderr }); };
+    ksu.exec(cmd, '{}', name);
+  });
+}
+function toast(m) { try { ksu.toast(m); } catch (e) {} }
+function q(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+function lines(t) { return String(t || '').split(/\r?\n/).filter(Boolean); }
+function lastLine(r) { const l = lines(r.stdout + '\n' + r.stderr); return l.length ? l[l.length - 1] : ''; }
+function mb(n) { n = Number(n) || 0; return n >= 1048576 ? (n / 1048576).toFixed(1) + ' МБ' : Math.ceil(n / 1024) + ' КБ'; }
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function row(name, size, btn, fn) {
+  const r = el('div', 'row');
+  r.appendChild(el('div', 'name', name));
+  r.appendChild(el('div', 'size', size));
+  const b = el('button', 'small', btn);
+  b.addEventListener('click', async () => { if (busy) return; busy = true; b.disabled = true; try { await fn(); } finally { busy = false; refreshIpa(); } });
+  r.appendChild(b);
+  return r;
+}
+
+async function refresh() {
+  const r = await exec(SH + ' status');
+  const kv = {};
+  lines(r.stdout).forEach(l => { const i = l.indexOf('='); if (i > 0) kv[l.slice(0, i)] = l.slice(i + 1); });
+  const dual = kv.dual === '1';
+  const hasRoot = kv.iosroot === '1';
+  document.getElementById('info').textContent =
+    'Слот: ' + (kv.slot || '?') +
+    ' · iosroot.img: ' + (hasRoot ? 'есть' : 'НЕТ') +
+    ' · boot: ' + (dual ? 'дуалбут' : kv.dual_old === '1' ? 'нужно обновление дуалбута' : kv.boot_stock === '1' ? 'обычный Android' : 'неизвестный') +
+    ' · бэкап: ' + (kv.backup === '1' ? 'есть' : 'нет') +
+    (kv.last_ios ? ' · последний запуск iOS: ' + kv.last_ios : '') + (r.errno ? ' · ' + r.stderr : '');
+  document.getElementById('hint').textContent = !hasRoot
+    ? 'Сначала запиши /data/volcano/iosroot.img через pinfile + extwrite (по инструкции с ПК).'
+    : dual
+      ? 'Телефон перезагрузится прямо в iOS. Выход: зажми питание ~15 с — вернётся Android.'
+      : 'Нажми «Установить дуалбут» ниже (сборка под ваш boot займёт пару секунд).';
+  document.getElementById('ios').disabled = !(dual && hasRoot);
+  const inst = document.getElementById('inst');
+  inst.disabled = !hasRoot || (dual || !(kv.boot_stock === '1' || kv.dual_old === '1'));
+  inst.textContent = !hasRoot
+    ? 'Нет /data/volcano/iosroot.img'
+    : kv.dual_old === '1'
+      ? 'Обновить дуалбут'
+      : dual
+        ? 'Дуалбут установлен (' + (kv.img || '?') + ')'
+        : 'Установить дуалбут';
+  document.getElementById('rest').disabled = !((dual || kv.dual_old === '1') && kv.backup === '1');
+  const l = await exec(SH + ' log');
+  document.getElementById('log').textContent = l.stdout;
+}
+
+async function refreshIpa() {
+  const r = await exec(IPA + ' status');
+  const queue = [], last = [], res = [], kv = {};
+  let err = '';
+  lines(r.stdout + '\n' + r.stderr).forEach(l => {
+    const i = l.indexOf('='); if (i <= 0) { if (/ОШИБКА/.test(l)) err = l; return; }
+    const k = l.slice(0, i), v = l.slice(i + 1);
+    if (k === 'queue') queue.push(v); else if (k === 'last') last.push(v); else if (k === 'result') res.push(v);
+    else if (k === 'error') err = v; else kv[k] = v;
+  });
+  const info = document.getElementById('ipainfo');
+  if (kv.inbox === 'ok') {
+    const st = kv.state === '1' ? 'ждёт запуска iOS' : kv.state === '2' ? 'iOS уже обработал' : 'пуст';
+    info.textContent = 'Ящик в корне iOS: ' + mb(kv.capacity) + ' · ' + st;
+  } else {
+    info.textContent = 'Ящик: ' + (err || 'не найден') + (/inbox not found|not valid/.test(err) ? ' (создаётся сам при первом запуске iOS: запусти iOS, подожди минуту на экране и вернись)' : '');
+  }
+  const qd = document.getElementById('queue'); qd.textContent = '';
+  if (!queue.length) qd.textContent = 'пусто';
+  queue.forEach(v => { const s = v.indexOf(' '); const size = v.slice(0, s), name = v.slice(s + 1);
+    qd.appendChild(row(name, mb(size), 'Убрать', async () => { const x = await exec(IPA + ' del ' + q(name)); toast(lastLine(x)); })); });
+  const lp = document.getElementById('last');
+  lp.textContent = '';
+  (last.length ? last : res.length ? res : ['—']).forEach(v => {
+    lp.appendChild(el('div', /^OK/.test(v) ? 'ok' : /^ERR/.test(v) ? 'err' : '', v));
+  });
+  const d = await exec(IPA + ' downloads');
+  const dd = document.getElementById('dls'); dd.textContent = '';
+  const dl = lines(d.stdout).filter(l => l.startsWith('dl=')).map(l => l.slice(3));
+  if (!dl.length) dd.textContent = 'нет .ipa в /sdcard/Download';
+  dl.forEach(v => { const s = v.indexOf(' '); const size = v.slice(0, s), path = v.slice(s + 1);
+    dd.appendChild(row(path.split('/').pop(), mb(size), 'В iOS', async () => {
+      document.getElementById('upmsg').textContent = 'Записываю ' + path.split('/').pop() + ' в ящик iOS…';
+      const x = await exec(IPA + ' add ' + q(path));
+      document.getElementById('upmsg').textContent = lastLine(x);
+      toast(lastLine(x));
+    })); });
+}
+
+function b64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+document.getElementById('pick').addEventListener('click', () => document.getElementById('file').click());
+document.getElementById('file').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f || busy) return;
+  const name = f.name.replace(/[\/\r\n']/g, '_');
+  if (!/\.ipa$/i.test(name) && !confirm(name + ' — не .ipa. Всё равно отправить?')) return;
+  busy = true;
+  const bar = document.getElementById('bar'), fill = bar.firstElementChild, msg = document.getElementById('upmsg');
+  bar.style.display = 'block'; fill.style.width = '0';
+  try {
+    let r = await exec(IPA + ' up_begin ' + q(name));
+    if (r.errno) throw new Error(lastLine(r));
+    const CH = 48 * 1024;
+    for (let o = 0; o < f.size; o += CH) {
+      const buf = new Uint8Array(await f.slice(o, o + CH).arrayBuffer());
+      r = await exec(IPA + ' up_chunk ' + q(name) + ' ' + b64(buf));
+      if (r.errno) throw new Error(lastLine(r));
+      fill.style.width = (100 * Math.min(f.size, o + CH) / f.size).toFixed(1) + '%';
+      msg.textContent = 'Загрузка ' + name + ': ' + mb(Math.min(f.size, o + CH)) + ' из ' + mb(f.size);
+    }
+    msg.textContent = 'Записываю в ящик iOS…';
+    r = await exec(IPA + ' up_end ' + q(name));
+    msg.textContent = lastLine(r);
+    toast(lastLine(r));
+  } catch (err) {
+    msg.textContent = 'Ошибка: ' + err.message;
+  } finally {
+    busy = false; bar.style.display = 'none'; refreshIpa();
+  }
+});
+
+function act(id, cmd, ask) {
+  const b = document.getElementById(id);
+  let armed = 0, text = '';
+  b.addEventListener('click', async () => {
+    if (b.disabled) return;
+    if (!armed) {
+      text = b.textContent;
+      b.textContent = 'Нажми ещё раз — подтвердить';
+      toast(ask);
+      document.getElementById('log').textContent = ask + '\nНажми кнопку ещё раз в течение 6 с.';
+      armed = setTimeout(() => { armed = 0; b.textContent = text; }, 6000);
+      return;
+    }
+    clearTimeout(armed); armed = 0;
+    b.textContent = 'Выполняю…';
+    b.disabled = true;
+    const r = await exec(SH + ' ' + cmd);
+    document.getElementById('log').textContent = (r.stdout || '') + (r.stderr ? '\n' + r.stderr : '');
+    toast(lastLine(r) || 'готово');
+    b.textContent = text;
+    refresh(); refreshIpa();
+  });
+}
+act('ios', 'ios', 'Перезагрузить в iOS? Выход: держать питание ~15 с.');
+act('inst', 'upgrade', 'Собрать и записать дуалбут в boot текущего слота? Сначала будет сделан проверенный бэкап.');
+act('rest', 'restore', 'Вернуть сохранённый boot из бэкапа?');
+act('fb', 'fastboot', 'Перезагрузить в fastboot?');
+refresh();
+refreshIpa();
+</script>
+</body>
+</html>
