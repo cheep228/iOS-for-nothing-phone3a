@@ -1,6 +1,6 @@
 id=ios_switch
 name=iOS Switch (Nothing Phone 3a) [ТОЛЬКО KERNELSU]
-version=v3.7
-versionCode=13
+version=v4.1
+versionCode=16
 author=ios-topaz port
-description=ТОЛЬКО ДЛЯ KERNELSU / SukiSU! Универсальный дуалбут iOS 16.5 для любого Nothing Phone 3a: собирает образ на устройстве из вашего boot и /data/volcano/iosroot.img после проверенного бэкапа. WebUI: установка .ipa, перезагрузка в iOS.
+description=ТОЛЬКО ДЛЯ KERNELSU / SukiSU! Универсальный дуалбут iOS 16.5 для любого Nothing Phone 3a: собирает образ на устройстве из вашего boot и /data/volcano/iosroot.img после проверенного бэкапа. WebUI: установка .ipa, перезагрузка в iOS. v4.1: интерфейс на GPU (Adreno 810), звук через динамик, Wi-Fi, глифы.

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# iOS Switch v3.7: .ipa apps for iOS (universal for any Nothing Phone 3a).
+# iOS Switch v4.1: .ipa apps for iOS (universal for any Nothing Phone 3a).
 #
 #   ipa.sh status | add FILE | del NAME | clear | downloads | sync | after_ios
 #   ipa.sh up_begin NAME | up_chunk NAME BASE64 | up_end NAME     (upload from the WebUI)

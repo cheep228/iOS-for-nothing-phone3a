@@ -233,6 +233,7 @@ struct image {
 	uint64_t sum;                   /* ... and what it added up to */
 	unsigned quiet;                 /* ... how many sums in a row came out the same */
 	bool sub_ok;                    /* ... refilled with glTexSubImage2D (until that fails) */
+	uint64_t alias_at;              /* the draw after which it was last copied from the target of its surface (alias_from_target()) */
 	GLenum to, internal, format, type;
 	uint32_t plane, seed;
 	GLsizei width, height;
@@ -247,6 +248,7 @@ struct eagl {
 	unsigned image_count;
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
+	GLint colour_level;             /* ... the level of it drawn into */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
 	GLuint writer;                  /* ... and one to copy a frame into its surface with (blit_targets) */
 	GLuint program;                 /* the one in use, as CoreAnimation has it */
@@ -332,6 +334,15 @@ static uint32_t slot_calls[SLOTS];
 static uint64_t slot_us[SLOTS];         /* topaz: time spent in each entry */
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
+static int share_shown = 1;             /* boot-arg glcopy=2: 0 (surfaces that are shown are copied; the screen's are still the GPU's) */
+static unsigned shot_every;             /* boot-arg glshot=N: the screen at frames N, 2N, 3N, 4N, a third the size, into /private/var/mobile/.sweet-shot-K */
+static unsigned shot_function = 99;     /* boot-arg glshotf=F: instead, a shot two frames after a draw of CoreAnimation's function F with no program */
+static unsigned shot_due, shot_taken;
+static double shot_gap, shot_after, shot_t0, shot_tlast;  /* glshots=S: shots S seconds apart at least; glshota=A: none in the first A seconds */
+static unsigned shot_draws;             /* boot-arg glshotd=D: instead, up to twelve shots of frames of D draws or more, six frames apart at least */
+static unsigned shot_last_frame;
+static int render_cpu = 7;              /* boot-arg glcpu=N (-1: none): the CPU the render thread is bound to (7: the A720 at 2.5 GHz) */
+static __thread bool render_bound;
 /*
  * A frame is not drawn into its surface's memory but into a texture of the library's own, and the
  * GPU copies it into the surface at the frame's end (one blit; the display's driver waits for that
@@ -583,6 +594,28 @@ image_forget(struct eagl *e, GLuint texture)
 	}
 }
 
+/*
+ * A texture that had an IOSurface and is given new pixels of its own (glTexImage2D and the like:
+ * CoreAnimation reuses its texture objects) is no longer that surface's: kept, every bind that
+ * saw the old surface change copied it over the new picture -- icons with another's picture,
+ * or sheared into slivers and stripes when the sizes differed.
+ */
+static void
+image_respecified(struct eagl *e, GLuint texture, GLint level)
+{
+	static unsigned told;
+	struct image *image;
+
+	if (level != 0 || texture == 0 || e->image_count == 0 || (image = image_of(e, texture)) == NULL || image->target) {
+		return;
+	}
+	if (told++ < 8) {
+		say("redwood-gl: texture %u (IOSurface %u, %d x %d) given pixels of its own: no longer the surface's\n", texture,
+		    IOSurfaceGetID(image->surface), image->width, image->height);
+	}
+	image_forget(e, texture);
+}
+
 /* Apple's OpenGL ES takes blue-first pixels into a texture called GL_RGBA; everybody else's calls the texture so too. */
 static GLenum
 internal_format(GLenum internal, GLenum format)
@@ -649,7 +682,7 @@ surface_shared(struct eagl *e, struct image *image)
 {
 	IOSurfaceRef surface = image->surface;
 
-	if (!share_surfaces || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
+	if (!share_surfaces || !share_shown || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
 	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
 	    (size_t)image->height != IOSurfaceGetHeight(surface) ||
 	    !redwood_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
@@ -814,6 +847,148 @@ surface_to_texture(struct eagl *e, struct image *image)
 	e->upload_bytes += row * (size_t)image->height;
 }
 
+/*
+ * A surface just attached that has a mirror: what it holds, into the library's texture (which is
+ * bound), by the GPU. Read by this processor it was 11 MB added up and copied, 10 ms a frame,
+ * and with vsurf=1 backboardd's screens are write-combined, slower still to read.
+ */
+static void
+mirror_to_texture(struct eagl *e, struct image *image)
+{
+	GLint read = 0, draw = 0, had_width = 0, had_height = 0;
+
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1000, &had_width);
+	glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1001, &had_height);
+	if (had_width != image->width || had_height != image->height) {
+		glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internal_format(image->internal, image->format), image->width,
+		    image->height, 0, image->format, image->type, NULL);
+	}
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	if (e->writer == 0) {
+		glGenFramebuffers(1, &e->writer);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+	GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);   /* (a blit is cut by the scissor box: CoreAnimation leaves one round what it redrew) */
+	glDisable(GL_SCISSOR_TEST);
+	glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
+	    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	if (scissored) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	image->seed = IOSurfaceGetSeed(image->surface);
+}
+
+/*
+ * glshot=N: at frames N, 2N, 3N, 4N, a pixel of every 4 x 4 of the screen, twice: what has been drawn
+ * into the texture (read back after glFinish; "SHOT W H tex\n", RGBA, rows bottom first) into
+ * /private/var/mobile/.sweet-shot-K, and the surface's own memory, which the display reads ("SHOT W H
+ * surf\n", the bytes as they are, rows top first) into .sweet-shot-Ks. Called after target_to_surface().
+ */
+static void
+shot_write(const char *path, const char *kind, size_t sw, size_t sh, const uint8_t *px)
+{
+	char head[48];
+	int n = snprintf(head, sizeof(head), "SHOT %zu %zu %s\n", sw, sh, kind);
+	FILE *f = fopen(path, "wb");
+
+	if (f != NULL) {
+		fwrite(head, 1, (size_t)n, f);
+		fwrite(px, 4, sw * sh, f);
+		fclose(f);
+	}
+	say("redwood-gl: shot %s into %s%s\n", kind, path, f != NULL ? "" : ": cannot write");
+}
+
+static int draw_log;
+static void draw_log_write(struct eagl *e, unsigned k);
+
+static void
+shot(struct eagl *e, struct image *image)
+{
+	unsigned k = shot_every ? (e->frames + 1) / shot_every : 0;
+	GLint read = 0;
+
+	if (shot_draws != 0) {
+		double now = CFAbsoluteTimeGetCurrent();
+		if (shot_t0 == 0) shot_t0 = now;
+		if (e->draws < shot_draws || shot_taken >= 12 || (shot_taken != 0 && e->frames < shot_last_frame + 6)
+		    || now < shot_t0 + shot_after || (shot_taken != 0 && now < shot_tlast + shot_gap)) {
+			return;
+		}
+		shot_tlast = now;
+		k = shot_taken + 1;
+		shot_last_frame = e->frames;
+	} else if (shot_due != 0 && e->frames >= shot_due) {
+		k = shot_taken + 1;
+	} else if (shot_every == 0 || (e->frames + 1) % shot_every != 0) {
+		return;
+	}
+	if (k == 0 || k > (shot_draws != 0 ? 12u : 4u) || k <= shot_taken || image->width < 1000 || image->height < 2000) {
+		return;
+	}
+	shot_taken = k;
+	shot_due = 0;
+	say("redwood-gl: shot %u at frame %u\n", k, e->frames);
+	if (draw_log) {
+		draw_log_write(e, k);
+	}
+	size_t w = (size_t)image->width, h = (size_t)image->height, sw = w / 4, sh = h / 4;
+	uint8_t *all = malloc(w * h * 4), *small = malloc(sw * sh * 4);
+	char path[64];
+
+	if (all == NULL || small == NULL) {
+		free(all);
+		free(small);
+		return;
+	}
+	glFinish();
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+	glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_PACK_ALIGNMENT, 4);
+	glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, all);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	for (size_t y = 0; y < sh; y++) {
+		for (size_t x = 0; x < sw; x++) {
+			memcpy(small + 4 * (y * sw + x), all + 4 * (4 * y * w + 4 * x), 4);
+		}
+	}
+	snprintf(path, sizeof(path), "/private/var/mobile/.sweet-shot-%u", k);
+	shot_write(path, "tex", sw, sh, small);
+	if (IOSurfaceLock(image->surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+		const uint8_t *base = IOSurfaceGetBaseAddress(image->surface);
+		size_t row = IOSurfaceGetBytesPerRow(image->surface);
+
+		for (size_t y = 0; base != NULL && y < sh; y++) {
+			for (size_t x = 0; x < sw; x++) {
+				memcpy(small + 4 * (y * sw + x), base + 4 * y * row + 16 * x, 4);
+			}
+		}
+		IOSurfaceUnlock(image->surface, kIOSurfaceLockReadOnly, NULL);
+		snprintf(path, sizeof(path), "/private/var/mobile/.sweet-shot-%us", k);
+		shot_write(path, "surf", sw, sh, small);
+	}
+	say("redwood-gl: frame %u: the screen, texture %u / IOSurface %u (%zu x %zu, '%.4s', mirror %u, invert %d)\n",
+	    e->frames + 1, image->texture, IOSurfaceGetID(image->surface), w, h,
+	    (const char *)&(uint32_t){ __builtin_bswap32(IOSurfaceGetPixelFormat(image->surface)) }, image->mirror,
+	    image->invert);
+	free(all);
+	free(small);
+}
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -839,8 +1014,13 @@ target_to_surface(struct eagl *e, struct image *image)
 		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
 		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
+		GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);   /* (a blit is cut by the scissor box: CoreAnimation leaves one round what it redrew) */
+		glDisable(GL_SCISSOR_TEST);
 		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		if (scissored) {
+			glEnable(GL_SCISSOR_TEST);
+		}
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
@@ -929,6 +1109,13 @@ frame_begin(struct eagl *e)
 		return;
 	}
 	e->in_frame = true;
+	if (!render_bound && render_cpu >= 0) {
+		/* this thread (CoreAnimation's render server) onto a big core: kern.sweet_bind (VOLCANO) */
+		int cpu = render_cpu;
+		render_bound = true;
+		say("redwood-gl: render thread on CPU %d: %s\n", cpu,
+		    sysctlbyname("kern.sweet_bind", NULL, NULL, &cpu, sizeof(cpu)) == 0 ? "bound" : "not bound");
+	}
 	e->began = now_us();
 	eagl_tracing = e->frames + 1 >= trace_first && e->frames + 1 <= trace_last;
 	if ((trace_at != 0 && e->began >= trace_at) || (trace_draws != 0 && e->last_draws == trace_draws) || trace_function_met) {
@@ -986,6 +1173,7 @@ frame_end(struct eagl *e, bool finished)
 	for (unsigned i = 0; i < e->image_count; i++) {
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
+			shot(e, &e->images[i]);
 			in_place++;
 			glFlush();                              /* (also after a glFinish: the copy is new since) */
 		}
@@ -1144,6 +1332,65 @@ drawing(struct eagl *e)
 	}
 }
 
+/*
+ * One surface, two textures: CoreAnimation draws into a surface (attachImage: a texture of ours,
+ * which goes into the surface's memory only at the frame's end, target_to_surface()) and shows it
+ * through another (texImageIOSurface), often in the same frame -- an icon or a widget made and then
+ * shown while it flies in. Shown from the surface's memory, that was what it had before: nothing
+ * (black, in the shape of its mask) or half of an old picture. So before a texture that shows a
+ * surface is used: what has been drawn into that surface this frame, copied into it by the GPU.
+ * (boot-arg glalias=0: not)
+ */
+static int alias_on = 1;
+static unsigned alias_copies;
+
+static void
+alias_from_target(struct eagl *e, struct image *image)
+{
+	struct image *from = NULL;
+	GLint read = 0, draw = 0;
+
+	for (unsigned i = 0; i < e->image_count; i++) {
+		struct image *t = &e->images[i];
+
+		if (t != image && t->target && t->drawn && t->surface == image->surface && t->texture != 0) {
+			from = t;
+			break;
+		}
+	}
+	if (from == NULL || from->texture == e->colour || image->alias_at == e->all_draws + e->draws) {
+		return;
+	}
+	image->alias_at = e->all_draws + e->draws;
+	GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+	if (alias_copies++ < 8) {
+		say("redwood-gl: texture %u shows IOSurface %u, drawn into this frame as texture %u: copied (%d x %d)%s\n",
+		    image->texture, IOSurfaceGetID(image->surface), from->texture, from->width, from->height,
+		    from->invert != image->invert ? ", turned over" : "");
+	}
+	glDisable(GL_SCISSOR_TEST);
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	if (e->writer == 0) {
+		glGenFramebuffers(1, &e->writer);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, from->texture, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+	glBlitFramebuffer(0, 0, from->width, from->height, 0, from->invert != image->invert ? image->height : 0, image->width,
+	    from->invert != image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	if (scissored) {
+		glEnable(GL_SCISSOR_TEST);
+	}
+	image->seed = IOSurfaceGetSeed(image->surface);
+}
+
 /* ---- the entries written by hand ---------------------------------------------------------------- */
 
 static void
@@ -1165,7 +1412,89 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	    image->wrapped && !image->painted && surface_changed(e, image))) {
 		surface_to_texture(e, image);
 	}
+	if (texture != 0 && alias_on && e->image_count != 0 && (image = image_of(e, texture)) != NULL && !image->target) {
+		alias_from_target(e, image);
+	}
 	EAGL_LEAVE(e, 0x30);
+}
+
+/* glmip=0: no mipmapped minification (a test: are the smaller levels what goes wrong?) */
+static int mip_on = 0;            /* (glmip=1 / glmip=2: off / only for CoreAnimation's own textures) */
+static int mip_flush = 1;         /* glmipflush=0: no flushes around drawing into levels (the A8XX ordering bug) */
+static unsigned mip_flushes;
+static int fb_flush = 1;          /* glfbflush=0: no flush when another framebuffer is bound */            /* glmip=1: mipmaps (their smaller levels come out as the whole chain laid flat: icons of nested squares) */
+
+static struct eagl *mip_e;               /* glmip=2: the context whose bound texture decides */
+
+static GLint
+no_mip(GLenum pname, GLint param)
+{
+	if (mip_on == 1 || pname != 0x2801 || param < 0x2700 || param > 0x2703) {
+		return param;
+	}
+	if (mip_on == 2 && mip_e != NULL && mip_e->unit < 8) {
+		GLuint t = mip_e->bound[mip_e->unit];
+		if (t != 0 && (mip_e->image_count == 0 || image_of(mip_e, t) == NULL)) {
+			return param;                   /* a texture of CoreAnimation's own: its levels are the GPU's, and right */
+		}
+	}
+	return (param & 1) ? 0x2601 : 0x2600;           /* ..._MIPMAP_... -> linear / nearest */
+}
+
+static void
+my_glGenerateMipmap(void *context, GLenum target)
+{
+	struct eagl *e = context;
+	static unsigned told, with_image, without;
+	struct image *image = NULL;
+	GLuint t = e->unit < 8 ? e->bound[e->unit] : 0;
+
+	EAGL_ENTER(e, 0x1550);
+	if (t != 0 && e->image_count != 0) {
+		image = image_of(e, t);
+	}
+	if (image) with_image++; else without++;
+	if (told < 4 || ((with_image + without) & 1023) == 0) {
+		told++;
+		say("redwood-gl: glGenerateMipmap texture %u: %s%s%s%s %d x %d (so far %u of surfaces, %u own)\n", t,
+		    image == NULL ? "own" : "IOSurface", image && image->shared ? " shared" : "", image && image->target ? " target" : "",
+		    image && image->mirror ? " mirrored" : "", image ? image->width : 0, image ? image->height : 0, with_image, without);
+	}
+	if (mip_flush) {
+		if (mip_flush == 2) glFinish(); else glFlush();      /* the draws into level 0 first: see my_glFramebufferTexture2D() */
+		mip_flushes++;
+	}
+	glGenerateMipmap(target);
+	if (mip_flush == 2) {
+		glFinish();
+	}
+	EAGL_LEAVE(e, 0x1550);
+}
+
+static void
+my_glTexParameteri(void *context, GLenum target, GLenum pname, GLint param)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x988);
+	mip_e = e;
+	glTexParameteri(target, pname, no_mip(pname, param));
+	EAGL_LEAVE(e, 0x988);
+}
+
+static void
+my_glTexParameterf(void *context, GLenum target, GLenum pname, GLfloat param)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x978);
+	mip_e = e;
+	if (pname == 0x2801) {
+		glTexParameteri(target, pname, no_mip(pname, (GLint)param));
+	} else {
+		glTexParameterf(target, pname, param);
+	}
+	EAGL_LEAVE(e, 0x978);
 }
 
 static void
@@ -1316,6 +1645,251 @@ half_float(uint16_t half)
 }
 
 /* gltrace_place: a line about a draw, if any of its first corners is inside the rectangle (or the rectangle inside them). */
+/* boot-arg gldrawlog=1 (with glshotd): every draw of a frame kept, and written next to each shot (.sweet-shot-Nd) */
+struct drawrec {
+	GLuint fb, colour, program, tex[2];
+	GLint level, minf[2];
+	float low[2], high[2];
+	unsigned short count;
+	unsigned char mode, blend, scissor, function;
+	float tm[4];                    /* the program's texmat0, as it is at the draw */
+	float at[3][4];                 /* attributes 1..3 of the draw's first vertex */
+	unsigned short attype[3];
+	unsigned char enabled;          /* vertex arrays 0..3 enabled, as the library has them */
+	short stride[4];
+	uintptr_t pointer[4];
+	GLint vbo;
+};
+static GLint texmat_at[256];            /* + 1: where texmat0 is in program N (0: not looked yet, -1 + 1: none) */
+
+static float
+half_to_float(uint16_t h)
+{
+	uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = (h >> 10) & 0x1f, man = h & 0x3ff, f;
+	float out;
+	if (exp == 0) {
+		out = (float)man / 16777216.0f;
+		return (h & 0x8000) ? -out : out;
+	}
+	f = sign | ((exp == 31 ? 255 : exp + 112) << 23) | (man << 13);
+	memcpy(&out, &f, 4);
+	return out;
+}
+static struct drawrec drawrecs[1200];
+static unsigned drawrec_n, drawrec_frame;
+
+static void
+draw_log_add(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
+{
+	struct drawrec *r;
+	if (drawrec_frame != e->frames) {
+		drawrec_frame = e->frames;
+		drawrec_n = 0;
+	}
+	if (drawrec_n >= sizeof(drawrecs) / sizeof(drawrecs[0])) {
+		return;
+	}
+	r = &drawrecs[drawrec_n++];
+	memset(r, 0, sizeof(*r));
+	r->fb = e->framebuffer;
+	r->colour = e->colour;
+	r->level = e->colour_level;
+	r->program = e->program;
+	r->tex[0] = e->bound[0];
+	r->tex[1] = e->bound[1];
+	r->count = (unsigned short)(count > 65535 ? 65535 : count);
+	r->mode = (unsigned char)mode;
+	r->blend = glIsEnabled(GL_BLEND);
+	r->scissor = glIsEnabled(GL_SCISSOR_TEST);
+	r->low[0] = r->low[1] = 1e9f;
+	r->high[0] = r->high[1] = -1e9f;
+	for (GLuint a = 0; a < 4; a++) {
+		GLint on = 0;
+		glGetVertexAttribiv(a, 0x8622, &on);
+		r->enabled |= on ? 1u << a : 0;
+		r->stride[a] = (short)e->arrays[a].stride;
+		r->pointer[a] = (uintptr_t)e->arrays[a].pointer;
+	}
+	glGetIntegerv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &r->vbo);
+	if (e->program != 0 && e->program < 256) {
+		if (texmat_at[e->program] == 0) {
+			texmat_at[e->program] = glGetUniformLocation(e->program, "texmat0") + 1;
+		}
+		if (texmat_at[e->program] > 0) {
+			glGetUniformfv(e->program, texmat_at[e->program] - 1, r->tm);
+		}
+	}
+	{
+		unsigned vertex0 = indices == NULL ? (unsigned)first : type == GL_UNSIGNED_SHORT ? ((const uint16_t *)indices)[0] :
+		    type == GL_UNSIGNED_BYTE ? ((const uint8_t *)indices)[0] : ((const uint32_t *)indices)[0];
+		for (unsigned a = 1; a < 4; a++) {
+			const uint8_t *at = e->arrays[a].pointer;
+			GLint size = e->arrays[a].size > 4 ? 4 : e->arrays[a].size;
+			unsigned bytes = e->arrays[a].type == GL_FLOAT ? 4 : e->arrays[a].type == GL_HALF_FLOAT || e->arrays[a].type == 0x8d61 ? 2 : 1;
+
+			r->attype[a - 1] = (unsigned short)e->arrays[a].type;
+			if (at == NULL || size <= 0 || (uintptr_t)at < 0x10000) {
+				continue;
+			}
+			at += (size_t)vertex0 * (size_t)(e->arrays[a].stride ? e->arrays[a].stride : size * bytes);
+			for (GLint c = 0; c < size; c++) {
+				if (bytes == 4) {
+					memcpy(&r->at[a - 1][c], at + 4 * c, 4);
+				} else if (bytes == 2) {
+					uint16_t h;
+					memcpy(&h, at + 2 * c, 2);
+					r->at[a - 1][c] = half_to_float(h);
+				} else {
+					r->at[a - 1][c] = at[c];
+				}
+			}
+		}
+	}
+	for (unsigned u = 0; u < 2; u++) {
+		if (r->tex[u] != 0) {
+			glActiveTexture(GL_TEXTURE0 + u);
+			glGetTexParameteriv(GL_TEXTURE_2D, 0x2801, &r->minf[u]);
+		}
+	}
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	if (e->arrays[0].pointer == NULL || e->arrays[0].type != GL_FLOAT) {
+		return;
+	}
+	for (GLsizei i = 0; i < count && i < 96; i++) {
+		unsigned vertex = indices == NULL ? (unsigned)(first + i) : type == GL_UNSIGNED_SHORT ?
+		    ((const uint16_t *)indices)[i] : type == GL_UNSIGNED_BYTE ? ((const uint8_t *)indices)[i] :
+		    ((const uint32_t *)indices)[i];
+		float place[2];
+		memcpy(place, (const uint8_t *)e->arrays[0].pointer + (size_t)vertex * (size_t)(e->arrays[0].stride ? e->arrays[0].stride :
+		    4 * e->arrays[0].size), sizeof(place));
+		for (unsigned a = 0; a < 2; a++) {
+			r->low[a] = place[a] < r->low[a] ? place[a] : r->low[a];
+			r->high[a] = place[a] > r->high[a] ? place[a] : r->high[a];
+		}
+	}
+}
+
+static void
+draw_log_write(struct eagl *e, unsigned k)
+{
+	char path[64];
+	FILE *f;
+	snprintf(path, sizeof(path), "/private/var/mobile/.sweet-shot-%ud", k);
+	f = fopen(path, "w");
+	if (f == NULL) {
+		return;
+	}
+	fprintf(f, "frame %u draws %u\n", e->frames, drawrec_n);
+	for (unsigned i = 0; i < drawrec_n; i++) {
+		const struct drawrec *r = &drawrecs[i];
+		fprintf(f, "%u fb %u col %u L%d prog %u n %u m %u bl %u sc %u box %.0f,%.0f-%.0f,%.0f tm %.4g,%.4g,%.4g,%.4g", i, r->fb,
+		    r->colour, r->level, r->program, r->count, r->mode, r->blend, r->scissor, (double)r->low[0], (double)r->low[1],
+		    (double)r->high[0], (double)r->high[1], (double)r->tm[0], (double)r->tm[1], (double)r->tm[2], (double)r->tm[3]);
+		fprintf(f, " en %x vbo %d", r->enabled, r->vbo);
+		for (unsigned a = 0; a < 4; a++) {
+			fprintf(f, " p%u=%lx/%d", a, (unsigned long)(r->pointer[a] & 0xffffff), r->stride[a]);
+		}
+		for (unsigned a = 0; a < 3; a++) {
+			if (r->attype[a] != 0) {
+				fprintf(f, " a%u(%x)=%.4g,%.4g,%.4g,%.4g", a + 1, r->attype[a], (double)r->at[a][0], (double)r->at[a][1],
+				    (double)r->at[a][2], (double)r->at[a][3]);
+			}
+		}
+		for (unsigned u = 0; u < 2; u++) {
+			struct image *im;
+			GLint w = 0, h = 0, w1 = 0, maxl = -1;
+			if (r->tex[u] == 0) {
+				continue;
+			}
+			im = e->image_count ? image_of(e, r->tex[u]) : NULL;
+			if (glIsTexture(r->tex[u])) {
+				glActiveTexture(GL_TEXTURE0 + u);
+				glBindTexture(GL_TEXTURE_2D, r->tex[u]);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, GL_TEXTURE_WIDTH, &w1);
+				glGetTexParameteriv(GL_TEXTURE_2D, 0x813D, &maxl);
+			}
+			fprintf(f, " t%u=%u(%dx%d l1w %d max %d minf %#x%s%s%s%s)", u, r->tex[u], w, h, w1, maxl, (unsigned)r->minf[u],
+			    im == NULL ? " own" : " surf", im && im->shared ? " shared" : "", im && im->target ? " target" : "",
+			    im && im->mirror ? " mirror" : "");
+		}
+		fputc('\n', f);
+	}
+	for (unsigned u = 0; u < 2; u++) {
+		glActiveTexture(GL_TEXTURE0 + u);
+		glBindTexture(GL_TEXTURE_2D, e->bound[u]);
+	}
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	{
+		/* every texture the frame's draws named: a 4 x 4 grid of its level 0, and what is known of its surface */
+		GLuint seen[256];
+		unsigned nseen = 0;
+		GLint read = 0;
+
+		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+		if (e->reader == 0) {
+			glGenFramebuffers(1, &e->reader);
+		}
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+		for (unsigned i = 0; i < drawrec_n; i++) {
+			for (unsigned u = 0; u < 2; u++) {
+				GLuint t = drawrecs[i].tex[u];
+				unsigned s;
+				struct image *im;
+				GLint w = 0, h = 0;
+
+				for (s = 0; s < nseen && seen[s] != t; s++) {
+				}
+				if (t == 0 || s < nseen || nseen >= 256 || !glIsTexture(t)) {
+					continue;
+				}
+				seen[nseen++] = t;
+				glBindTexture(GL_TEXTURE_2D, t);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+				glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+				im = e->image_count ? image_of(e, t) : NULL;
+				fprintf(f, "tex %u %dx%d", t, w, h);
+				if (im != NULL) {
+					GLuint partner = 0;
+					for (unsigned j = 0; j < e->image_count; j++) {
+						if (&e->images[j] != im && e->images[j].surface == im->surface) {
+							partner = e->images[j].texture;
+						}
+					}
+					fprintf(f, " surf %u %zux%zu bpr %zu fmt %.4s seed %u/%u%s%s%s%s%s%s%s partner %u",
+					    IOSurfaceGetID(im->surface), IOSurfaceGetWidth(im->surface), IOSurfaceGetHeight(im->surface),
+					    IOSurfaceGetBytesPerRow(im->surface),
+					    (const char *)&(uint32_t){ __builtin_bswap32(IOSurfaceGetPixelFormat(im->surface)) },
+					    im->seed, IOSurfaceGetSeed(im->surface), im->shared ? " shared" : "", im->target ? " target" : "",
+					    im->mirror ? " mirror" : "", im->invert ? " invert" : "", im->alpha_first ? " alphafirst" : "",
+					    im->wrapped ? " wrapped" : "", im->drawn ? " drawn" : "", partner);
+				}
+				glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+				if (w > 0 && h > 0 && glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+					fprintf(f, " px");
+					for (int gy = 0; gy < 4; gy++) {
+						for (int gx = 0; gx < 4; gx++) {
+							uint8_t px[4] = { 0 };
+							glReadPixels((GLint)((gx * 2 + 1) * w / 8), (GLint)((gy * 2 + 1) * h / 8), 1, 1, GL_RGBA,
+							    GL_UNSIGNED_BYTE, px);
+							fprintf(f, " %02x%02x%02x%02x", px[0], px[1], px[2], px[3]);
+						}
+					}
+				} else {
+					fprintf(f, " (not readable)");
+				}
+				fputc('\n', f);
+			}
+		}
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+		glBindTexture(GL_TEXTURE_2D, e->bound[e->unit]);
+	}
+	fclose(f);
+	say("redwood-gl: shot %u: %u draws listed\n", k, drawrec_n);
+}
+
 static void
 trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices, GLint first, GLsizei count)
 {
@@ -2027,6 +2601,9 @@ census_draw(struct eagl *e, unsigned function, unsigned kind)
 
 	if (frame_lines && function < 90) {
 		frame_noprog[function][kind]++;
+	}
+	if (function == shot_function && shot_due == 0 && shot_taken < 4) {
+		shot_due = e->frames + 2;
 	}
 	if (!census_on || function >= 90) {
 		return;
@@ -2858,6 +3435,9 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	if (trace_placing) {
 		trace_placed_draw(e, mode, 0, NULL, first, count);
 	}
+	if (draw_log) {
+		draw_log_add(e, mode, 0, NULL, first, count);
+	}
 	if (group_draw_begin(e, enabled)) {
 		glDrawArrays(mode, first, count);
 		group_draw_end(e, enabled);
@@ -2895,6 +3475,9 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 	}
 	if (trace_placing) {
 		trace_placed_draw(e, mode, type, indices, 0, count);
+	}
+	if (draw_log) {
+		draw_log_add(e, mode, type, indices, 0, count);
 	}
 	if (group_draw_begin(e, enabled)) {
 		glDrawElements(mode, count, type, indices);
@@ -3051,6 +3634,7 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 	clear_now(e);
 	if (target == GL_TEXTURE_2D && e->unit < 8) {
 		group_forget(e, e->bound[e->unit]);
+		image_respecified(e, e->bound[e->unit], level);
 	}
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
 	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
@@ -3116,6 +3700,9 @@ my_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum inte
 	if (level == 0) {
 		note_format("compressed", internal, 0, 0, width, height);
 	}
+	if (target == GL_TEXTURE_2D && e->unit < 8) {
+		image_respecified(e, e->bound[e->unit], level);
+	}
 	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
 	EAGL_LEAVE(e, 0xbe8);
 }
@@ -3130,6 +3717,10 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 		eagl_trace("glBindFramebuffer(%#x, %u)\n", target, framebuffer);
 	}
 	clear_now(e);                   /* (a clear put off is of what was drawn into until now) */
+	if (fb_flush && target != GL_READ_FRAMEBUFFER && framebuffer != e->framebuffer) {
+		glFlush();              /* the A8XX ordering bug again: see my_glFramebufferTexture2D() */
+		mip_flushes++;
+	}
 	glBindFramebuffer(target, framebuffer);
 	if (target == GL_READ_FRAMEBUFFER) {
 		EAGL_LEAVE(e, 0x1508);
@@ -3169,6 +3760,20 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 	}
 	if (eagl_tracing) {
 		eagl_trace("glFramebufferTexture2D(%#x, %#x, %#x, %u, %d)\n", target, attachment, to, texture, level);
+	}
+	/*
+	 * A8XX (Mesa freedreno, sysmem): drawing into one level and then another level of the same
+	 * texture (or level 0 and then glGenerateMipmap) without a flush between comes out in the wrong
+	 * order: every level reads as level 0, icons drawn as their mip chain laid flat, blur rows smeared
+	 * (gl_test rt_probe; a glReadPixels between the draws makes it right). So a flush at every change
+	 * of the level drawn into.
+	 */
+	if (mip_flush && (fb_flush || level != 0 || e->colour_level != 0)) {
+		glFlush();
+		mip_flushes++;
+	}
+	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
+		e->colour_level = level;
 	}
 	glFramebufferTexture2D(target, attachment, to, texture, level);
 	EAGL_LEAVE(e, 0x1530);
@@ -3585,7 +4190,9 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	 * around, to be shown): a texture that is not the surface's memory starts with what the surface holds.
 	 */
 	began = now_us();
-	if (surface_mirrored(e, image) || !surface_shared(e, image)) {
+	if (surface_mirrored(e, image)) {
+		mirror_to_texture(e, image);
+	} else if (!surface_shared(e, image)) {
 		surface_changed(e, image);              /* (what it adds up to now) */
 		surface_to_texture(e, image);
 	}
@@ -3714,7 +4321,27 @@ install(void)
 		if ((argument = strstr(arguments, "glshow=")) != NULL) {
 			shown_texture = (GLuint)strtoul(argument + 7, NULL, 10);
 		}
+		if ((argument = strstr(arguments, "glshot=")) != NULL) {
+			shot_every = (unsigned)strtoul(argument + 7, NULL, 10);
+		}
+		alias_on = strstr(arguments, "glalias=0") == NULL;
+		mip_on = strstr(arguments, "glmip=1") != NULL ? 1 : strstr(arguments, "glmip=2") != NULL ? 2 : 0;
+		mip_flush = strstr(arguments, "glmipflush=0") != NULL ? 0 : strstr(arguments, "glmipflush=2") != NULL ? 2 : 1;
+		fb_flush = strstr(arguments, "glfbflush=0") == NULL;
+		draw_log = strstr(arguments, "gldrawlog=1") != NULL;
+		if ((argument = strstr(arguments, "glshotd=")) != NULL) {
+			shot_draws = (unsigned)strtoul(argument + 8, NULL, 10);
+		}
+		if ((argument = strstr(arguments, "glshots=")) != NULL) shot_gap = strtod(argument + 8, NULL);
+		if ((argument = strstr(arguments, "glshota=")) != NULL) shot_after = strtod(argument + 8, NULL);
+		if ((argument = strstr(arguments, "glshotf=")) != NULL) {
+			shot_function = (unsigned)strtoul(argument + 8, NULL, 10);
+		}
+		if ((argument = strstr(arguments, "glcpu=")) != NULL) {
+			render_cpu = (int)strtol(argument + 6, NULL, 10);
+		}
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
+		share_shown = strstr(arguments, "glcopy=2") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {

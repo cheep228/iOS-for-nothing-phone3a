@@ -23,7 +23,7 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #define CACHE_BASE 0x180000000UL
 #define REDWOOD_GL "/usr/lib/libredwood-gl.dylib"
-#define LOG "/private/var/.sweet-gl-log"
+#define LOG "/private/var/mobile/.sweet-gl-log"    /* (backboardd is mobile: /private/var is not its to write) */
 
 static uintptr_t slide;
 

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# iOS Switch v3.7 (Nothing Phone 3a / volcano): universal dual boot from the phone.
+# iOS Switch v4.1 (Nothing Phone 3a / volcano): universal dual boot from the phone.
 # ONLY FOR KERNELSU / SukiSU.
 #
 #   common.sh status | install | upgrade | ios | restore | fastboot | mkpcboot | remove | migrate | log

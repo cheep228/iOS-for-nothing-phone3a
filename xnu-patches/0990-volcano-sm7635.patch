@@ -143,7 +143,7 @@ index 7fd9be1..f61e54a 100644
  
  #if CONFIG_MACF
 diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
-index 94c7552..1a5a91a 100644
+index 94c7552..7177870 100644
 --- a/bsd/dev/sweet_cpufreq.c
 +++ b/bsd/dev/sweet_cpufreq.c
 @@ -8,6 +8,8 @@
@@ -155,7 +155,7 @@ index 94c7552..1a5a91a 100644
  
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  int sweet_cpufreq_max(void);
-@@ -18,10 +20,336 @@ int sweet_cpufreq_max(void);
+@@ -18,10 +20,337 @@ int sweet_cpufreq_max(void);
  #define CPUFREQ_PERF_STATE      0x920u
  #define CPUFREQ_LUT_MAX         12
  
@@ -264,6 +264,7 @@ index 94c7552..1a5a91a 100644
 +}
 +
 +#include <sys/proc.h>
++#include <sys/sysctl.h>
 +#include <mach/task_info.h>
 +extern kern_return_t task_info(task_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
 +extern task_t proc_task(proc_t);
@@ -493,12 +494,35 @@ index 94c7552..1a5a91a 100644
  	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
  	if (!on) {
  		return 0;
+@@ -52,3 +381,22 @@ sweet_cpufreq_max(void)
+ 	return 0;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
++
++/* kern.sweet_bind: write a CPU number to run the calling thread on that CPU only, -1 to let it go again */
++extern int sweet_bind_cpu(int cpu);
++static int
++sweet_bind_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int cpu = -2, error = sysctl_handle_int(oidp, &cpu, 0, req);
++
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (cpu < -1 || cpu >= 8) {
++		return EINVAL;
++	}
++	return sweet_bind_cpu(cpu) == 0 ? 0 : ENXIO;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_bind, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
++    sweet_bind_sysctl, "I", "bind the calling thread to a CPU (-1: none)");
 diff --git a/bsd/dev/sweet_glyph.c b/bsd/dev/sweet_glyph.c
 new file mode 100755
-index 0000000..7fe0dfc
+index 0000000..fcf4b19
 --- /dev/null
 +++ b/bsd/dev/sweet_glyph.c
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,287 @@
 +/*
 + * sweet_glyph.c: Nothing Phone 3a (volcano) Glyph LEDs.
 + * AW20036 36-channel LED matrix driver on QUP1 SE0 (Linux i2c-7) at 0x3a.
@@ -734,12 +758,64 @@ index 0000000..7fe0dfc
 +}
 +SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
 +    0, 0, sysctl_sweet_gpu_peek, "S", "GPU memory peek");
++
++/* kern.sweet_gpu_test: write a mode, read the kernel's own A2D fill result (VolcanoAdreno.cpp volcano_rg_selftest) */
++extern int volcano_rg_selftest(uint32_t mode, uint32_t *out, const uint32_t *pairs, uint32_t npairs) __attribute__((weak));
++static uint32_t sweet_gpu_testin[1 + 2 * 512];
++static int
++sysctl_sweet_gpu_test SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t out[10] = { 0 };
++	uint32_t mode = 0;
++	size_t inlen;
++	int error;
++
++	if (req->newptr == USER_ADDR_NULL) {
++		return EINVAL;
++	}
++	inlen = req->newlen;
++	if (inlen < 4 || inlen > sizeof(sweet_gpu_testin)) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, sweet_gpu_testin, inlen);
++	mode = sweet_gpu_testin[0];
++	if (error) {
++		return error;
++	}
++	if (volcano_rg_selftest == NULL) {
++		return ENOTSUP;
++	}
++	out[9] = (uint32_t)volcano_rg_selftest(mode, out, sweet_gpu_testin + 1, (uint32_t)((inlen - 4) / 8));
++	return SYSCTL_OUT(req, out, sizeof(out));
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_test, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_test, "S", "GPU A2D self test");
++
++/* kern.sweet_gpu_regs: 0x2c00 GPU register reads (VolcanoAdreno.cpp volcano_rg_regs) */
++extern int volcano_rg_regs(uint32_t *out, uint32_t n) __attribute__((weak));
++static uint32_t sweet_gpu_regbuf[0x2c00];
++static int
++sysctl_sweet_gpu_regs SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (volcano_rg_regs == NULL) {
++		return ENOTSUP;
++	}
++	int k = volcano_rg_regs(sweet_gpu_regbuf, 0x2c00);
++	if (k <= 0) {
++		return EBUSY;
++	}
++	return SYSCTL_OUT(req, sweet_gpu_regbuf, 4 * (size_t)k);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_regs, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_sweet_gpu_regs, "S", "GPU registers");
 diff --git a/bsd/dev/sweet_i2c13.c b/bsd/dev/sweet_i2c13.c
 new file mode 100644
-index 0000000..a418268
+index 0000000..af3ebd7
 --- /dev/null
 +++ b/bsd/dev/sweet_i2c13.c
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,267 @@
 +/*
 + * topaz: polled FIFO I2C on QUP0 SE1 (battery bus: SM5602 fuel gauge 0x71,
 + * bq2589x-class charger 0x6a). Values from MakrSas/topaz-woa TopazBattery
@@ -758,6 +834,7 @@ index 0000000..a418268
 +int sweet_i2c13_init(void);
 +int sweet_i2c13_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
 +int sweet_i2c13_write(uint8_t addr, uint8_t reg, uint8_t val);
++int sweet_i2c13_write16(uint8_t addr, uint8_t reg, uint16_t val);
 +
 +#define I2C13_SE_PA      0x00898000u
 +#define I2C13_GCC_PA     0x00100000u
@@ -926,6 +1003,21 @@ index 0000000..a418268
 +	}
 +	lck_mtx_lock(&sweet_i2c13_lock);
 +	int err = i2c13_msg(addr, tx, 2, NULL, 0, false);
++	lck_mtx_unlock(&sweet_i2c13_lock);
++	return err;
++}
++
++/* fix160: one 16-bit register write, big-endian (TFA98xx) */
++int
++sweet_i2c13_write16(uint8_t addr, uint8_t reg, uint16_t val)
++{
++	uint8_t tx[3] = { reg, (uint8_t)(val >> 8), (uint8_t)val };
++
++	if (!i2c13_ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&sweet_i2c13_lock);
++	int err = i2c13_msg(addr, tx, 3, NULL, 0, false);
 +	lck_mtx_unlock(&sweet_i2c13_lock);
 +	return err;
 +}
@@ -4879,7 +4971,7 @@ index 7a32a23..1d10d4b 100644
  		// note that this will not necessarily halt or restart the system...
  		// Implementors of this function will check the type and take action accordingly
 diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
-index a4e5569..c06ce12 100644
+index a4e5569..d176f00 100644
 --- a/iokit/Kernel/arm/RedwoodGPU.cpp
 +++ b/iokit/Kernel/arm/RedwoodGPU.cpp
 @@ -65,6 +65,11 @@ void redwood_gpu_unmap(uint64_t address, uint64_t size);
@@ -4894,7 +4986,17 @@ index a4e5569..c06ce12 100644
  bool redwood_gpu_done(uint32_t fence);
  uint32_t redwood_gpu_last(void);
  void redwood_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
-@@ -1081,6 +1086,52 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1048,6 +1053,9 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		if (b->surface != NULL && b->surface->gpuPool) {
+ 			continue;                       /* topaz: GPU pool memory is write-combined: nothing in the cache */
+ 		}
++		if (b->surface != NULL && b->surface->scanoutSlot >= 0 && b->surface->mapCache == kIOMapWriteCombineCache) {
++			continue;                       /* volcano vsurf=1: backboardd's screens, write-combined (SweetSurface.cpp) */
++		}
+ 		if (b->surface != NULL) {
+ 			uint32_t seed = *(volatile uint32_t *) ((uint8_t *) b->surface->state->getBytesNoCopy() + 0xc);
+ 
+@@ -1081,6 +1089,52 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  		addresses[count] = b->address + cmds[i].submit_offset;
  		words[count++] = cmds[i].size / 4;
  	}
@@ -4947,7 +5049,7 @@ index a4e5569..c06ce12 100644
  	request->fence = redwood_gpu_submit(addresses, words, count);
  	if (gpu_log && request->fence != 0) {
  		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
-@@ -1271,6 +1322,8 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+@@ -1271,6 +1325,8 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
  			if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
  				waitOver(&r.cpuPrep.timeout, redwood_gpu_last());
  			}
@@ -5566,6 +5668,79 @@ index 1d3ee17..cd2d642 100644
 +	IOLog("SHOT end\n");
 +}
 +#endif /* VOLCANO */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index e17297a..670d4ce 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -48,6 +48,7 @@
+ 
+ /* topaz GPU (TopazAdreno.cpp): the GPU pool below 4 GiB */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
++extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ extern "C" void topaz_gpu_pool_free(uint64_t pa, uint64_t size);
+ extern "C" IOMemoryDescriptor *topaz_gpu_pool_md(uint64_t pa, uint64_t size);
+ 
+@@ -130,6 +131,22 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+ 	sweet_scanout_h[1] = h2;
+ }
+ 
++/*
++ * Volcano (A810, RedwoodGPU over VolcanoAdreno): boot-arg vsurf=1 gives surfaces the 64 guard rows
++ * past the picture that RedwoodGPU wants before it hands a surface's memory to the GPU (the GPU
++ * writes whole tiles), without gpu=1 (which starts TopazAdreno, the Adreno 610 of topaz).
++ */
++static bool
++sweet_vsurf(void)
++{
++	static int v = -1;
++	if (v < 0) {
++		uint32_t on = 0;
++		v = PE_parse_boot_argn("vsurf", &on, sizeof(on)) && on != 0;
++	}
++	return v != 0;
++}
++
+ static bool
+ sweet_scanout_eligible(const SweetSurface *s)
+ {
+@@ -1039,7 +1056,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			 */
+ 			IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-			    s->allocSize, 0x00000000fffff000ull);
++			    sweet_vsurf() ? sweet_round_upage(s->allocSize + 64ull * s->bytesPerRow) : s->allocSize,
++			    0x00000000fffff000ull);
+ 			uint64_t pa = cmem != NULL ? cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+ 			if (cmem != NULL && (pa == 0 || pa + s->allocSize > 0x100000000ull)) {
+ 				cmem->release();
+@@ -1057,6 +1075,18 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				if (va != 0) {
+ 					bzero((void *)va, s->allocSize);
+ 				}
++				/*
++				 * vsurf=1: backboardd's screens are drawn by the GPU and read by the display, never by
++				 * this processor: write-combined for backboardd, out of the cache once now, and
++				 * RedwoodGPU need not push 11 MB out of the cache for every submission (8-16 ms a frame).
++				 */
++				char who[32];
++				proc_selfname(who, sizeof(who));
++				uint32_t wc = 1;
++				if (sweet_vsurf() && va != 0 && strcmp(who, "backboardd") == 0 && !(PE_parse_boot_argn("vsurfwc", &wc, sizeof(wc)) && wc == 0)) {
++					sweet_dcache_flush(va, (unsigned)cmem->getLength());
++					s->mapCache = kIOMapWriteCombineCache;
++				}
+ 				if (!sweet_surface_publish(s)) {
+ 					ret = kIOReturnNoResources;
+ 				}
+@@ -1072,7 +1102,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			static int gpu_low = -1;        /* boot-arg gpu=1: surfaces the Adreno draws into stay below 4 GiB */
+ 			if (gpu_low < 0) {
+ 				uint32_t on = 0;
+-				gpu_low = PE_parse_boot_argn("gpu", &on, sizeof(on)) && on != 0;
++				gpu_low = (PE_parse_boot_argn("gpu", &on, sizeof(on)) && on != 0) || sweet_vsurf();
+ 			}
+ 			/*
+ 			 * gpu=1: physically contiguous memory (up to 16 MB: a full screen, 1125x2436, is 11 MB), so that the Adreno, whose
 diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
 index 16da336..6d0c697 100644
 --- a/iokit/Kernel/arm/TopazAdreno.cpp
@@ -5718,7 +5893,7 @@ index 16da336..6d0c697 100644
  		gpu_wr(0x808, 0);
  	}
 diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
-index 6bfe1a2..c5dc46f 100644
+index 6bfe1a2..b296a0a 100644
 --- a/iokit/Kernel/arm/TopazAudio.cpp
 +++ b/iokit/Kernel/arm/TopazAudio.cpp
 @@ -33,11 +33,29 @@ extern "C" uint64_t topaz_scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_
@@ -5787,9 +5962,11 @@ index 6bfe1a2..c5dc46f 100644
 +static uint64_t a_st[2] = { 9, 9 }, a_res[2] = { 9, 9 };
 +static uint32_t a_order = 1;
 +
-+static bool
+ static bool
+-adsp_load(void)
 +pas_auth(uint32_t pas_id, int slot)
-+{
+ {
+-	int64_t mdt_size = topaz_part_fw_size("image/adsp.mdt");
 +	uint64_t res = 0;
 +	uint64_t st = topaz_scm(SCM_FN(SCM_SVC_PIL, PIL_AUTH_RESET), 1, pas_id, 0, 0, &res);
 +	LOG("PAS auth_and_reset %x: ret=%llx res=%llx", pas_id, st, res);
@@ -5797,11 +5974,9 @@ index 6bfe1a2..c5dc46f 100644
 +	return st == 0 && res == 0;
 +}
 +
- static bool
--adsp_load(void)
++static bool
 +pas_load(const char *base, uint32_t pas_id, uint32_t carve_pa, uint32_t carve_size, bool do_auth = true, int slot = -1)
- {
--	int64_t mdt_size = topaz_part_fw_size("image/adsp.mdt");
++{
 +	char mdt_name[32];
 +	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", base);
 +	int64_t mdt_size = topaz_part_fw_size(mdt_name);
@@ -5998,7 +6173,7 @@ index 6bfe1a2..c5dc46f 100644
  			if (strcmp(pd_map[i].svc, name) != 0) {
  				continue;
  			}
-@@ -1213,6 +1299,10 @@ gpr_poll(void)
+@@ -1213,6 +1299,11 @@ gpr_poll(void)
  extern "C" bool topaz_rpm_write(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
  extern "C" bool topaz_smmu_identity(uint32_t sid, uint32_t mask, const char *name);
  extern "C" int  sweet_i2c1_init(void);
@@ -6006,10 +6181,622 @@ index 6bfe1a2..c5dc46f 100644
 +extern "C" int  sweet_i2c7_init(void);
 +extern "C" int  sweet_i2c7_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
 +extern "C" int  sweet_i2c13_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
++extern "C" int  sweet_i2c13_write16(uint8_t addr, uint8_t reg, uint16_t val);
  extern "C" int  sweet_i2c1_write(uint8_t addr, uint8_t reg, uint8_t val);
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  
-@@ -1884,6 +1974,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1242,7 +1333,7 @@ gpr_reply(const struct gpr_hdr *h, const uint8_t *data, uint32_t len)
+ static bool
+ gpr_call(uint32_t dst, uint32_t src, uint32_t opcode, bool apm_hdr, const uint32_t *dw, uint32_t n, unsigned timeout_ms)
+ {
+-	uint32_t pkt[96], k = 6;
++	uint32_t pkt[128], k = 6;                       /* fix162: room for the volcano open */
+ 
+ 	if (n + 10 > sizeof(pkt) / 4) {
+ 		return false;
+@@ -1284,7 +1375,8 @@ apm(uint32_t opcode, bool apm_hdr, const uint32_t *dw, uint32_t n)
+ 		return false;
+ 	}
+ 	if (call_op == GPR_BASIC_RSP_RESULT && call_words >= 2 && call_rsp[1] != 0) {
+-		LOG("apm %08x: status %u", opcode, call_rsp[1]);
++		LOG("apm %08x: status %u (reply %u words: %08x %08x %08x %08x)", opcode, call_rsp[1], call_words, call_rsp[0],
++		    call_rsp[1], call_words > 2 ? call_rsp[2] : 0, call_words > 3 ? call_rsp[3] : 0);
+ 		return false;
+ 	}
+ 	return true;
+@@ -1533,6 +1625,7 @@ amp_on(bool on)
+ #define APM_RSP_MEM_MAP     0x02001001u
+ 
+ static uint32_t ring_map, pos_map;
++static uint32_t gvar;                                   /* fix161: graph variant (volcano) */
+ 
+ /* APM_CMD_SHARED_MEM_MAP_REGIONS, raw (no apm_cmd_header); msw 1 = the SMMU SID offset */
+ static bool
+@@ -1564,39 +1657,283 @@ sg_cmd(uint32_t opcode)
+ static bool
+ graph_open(uint64_t ring_pa, uint32_t ring_bytes, uint64_t pos_pa)
+ {
+-	static const uint32_t open[] = {
++	uint32_t open[] = {
+ 		1, 0x08001001, 48, 0, 1, SG, 3, 0x0800100E, 4, 2, 0x0800100F, 4, 1, 0x08001010, 4, 1,
+ 		1, 0x08001000, 64, 0, 1, CONT, 4, 0x08001011, 8, 1, 3, 0x08001012, 4, 1, 0x08001013, 4, 8192, 0x08001014, 4, 2,
+ 		1, 0x08001002, 32, 0, 1, SG, CONT, 2, 0x07001006, PULL, 0x07001023, DMA,
+ 		1, 0x08001003, 56, 0, 2, PULL, 1, 0x08001015, 8, 0, 1, DMA, 1, 0x08001015, 8, 1, 0, 0,
+ 		1, 0x08001004, 24, 0, 1, PULL, 1, DMA, 2, 0
+ 	};
+-	const uint32_t ch = 2, rate = 48000;
+-	uint32_t mf[12] = { PULL, 0x0800100C, 32, 0, 1, 0x09001000, 20, rate, 16 | (1u << 16), 16 | (15u << 16),
++	uint32_t openv[] = {                            /* fix162: volcano, container/sub-graph props as in its ACDB */
++		1, 0x08001001, 48, 0, 1, SG, 3, 0x0800100E, 4, 2, 0x0800100F, 4, 2, 0x08001010, 4, 0xFFFFFFFFu,
++		1, 0x08001000, 100, 0, 1, CONT, 7, 0x08001011, 8, 1, 0x0B001001, 0x08001012, 4, 1, 0x08001013, 4, 8192,
++		0x08001014, 4, 2, 0x08001174, 4, 1, 0x080010CB, 4, 0xFFFFFFFFu, 0x0800124D, 4, 1, 0,
++		1, 0x08001002, 32, 0, 1, SG, CONT, 2, 0x07001006, PULL, 0x07001023, DMA,
++		1, 0x08001003, 56, 0, 2, PULL, 1, 0x08001015, 8, 0, 1, DMA, 1, 0x08001015, 8, 1, 0, 0,
++		1, 0x08001004, 24, 0, 1, PULL, 1, DMA, 2, 0
++	};
++	uint32_t *op = volc ? openv : open;
++	const uint32_t on = volc ? sizeof(openv) / 4 : sizeof(open) / 4;
++	const uint32_t ch = 2, rate = 48000, bits = volc ? 32 : 16;
++	if (volc && gvar != 1) {                        /* fix160: I2S_SINK on PRI MI2S instead of CODEC_DMA_SINK */
++		for (uint32_t i = 0; i < on; i++) {
++			if (op[i] == 0x07001023u) {
++				op[i] = 0x0700100Au;
++			}
++		}
++	}
++	if (volc && gvar == 99) {                       /* fix162 variant, off since fix166 */
++		for (uint32_t i = 0; i + 2 < on; i++) {
++			if (op[i] == 0x08001012u && op[i + 1] == 4) {
++				op[i + 2] = 4;
++			}
++		}
++	}
++	uint32_t mf[12] = { PULL, 0x0800100C, 32, 0, 1, 0x09001000, 20, rate, bits | (1u << 16), bits | ((bits - 1) << 16),
+ 		            1 | (ch << 16), 1 | (2u << 8) };
+ 	bool ok = mem_map(ring_pa, ring_bytes, 0, &ring_map) && mem_map(pos_pa, 0x1000, 2, &pos_map) &&
+-	    apm(APM_GRAPH_OPEN, true, open, sizeof(open) / 4);
++	    apm(APM_GRAPH_OPEN, true, op, on);
+ 	uint32_t pc[12] = { PULL, 0x0800100A, 28, 0, (uint32_t)ring_pa, 1, ring_bytes, ring_map,
+ 		            (uint32_t)pos_pa, 1, pos_map, 0 };
+-	uint32_t ep[8] = { DMA, 0x08001017, 12, 0, rate, 16 | (ch << 16), 1, 0 };
++	uint32_t ep[8] = { DMA, 0x08001017, 12, 0, rate, bits | (ch << 16), 1, 0 };
+ 	uint32_t intf[8] = { DMA, 0x08001063, 12, 0, 1, 2, 3, 0 };          /* RXTX, RX_1, channels 0x3 */
++	/* volcano: PARAM_ID_I2S_INTF_CFG LPAIF, PRIMARY, SD0, WS internal (master) */
++	/* fix167: SD1 (sd_line_idx 2) as Android; SD0 carries the amps' feedback */
++	uint32_t i2s[8] = { DMA, 0x08001019, 12, 0, 0, 0, 2u | (1u << 16), 0 };
++	uint32_t fsf[6] = { DMA, 0x08001018, 4, 0, 1, 0 };
+ 
+-	ok = ok && apm(APM_SET_CFG, true, mf, 12) && apm(APM_SET_CFG, true, pc, 12) && apm(APM_SET_CFG, true, ep, 8) &&
+-	    apm(APM_SET_CFG, true, intf, 8) && sg_cmd(APM_GRAPH_PREPARE);
++	ok = ok && apm(APM_SET_CFG, true, mf, 12) && apm(APM_SET_CFG, true, pc, 12) && apm(APM_SET_CFG, true, ep, 8);
++	if (volc && gvar != 1) {
++		ok = ok && apm(APM_SET_CFG, true, i2s, 8);
++		if (ok && !apm(APM_SET_CFG, true, fsf, 6)) {
++			LOG("t=%u.%03u graph: frame size factor refused (going on)", T);
++		}
++	} else {
++		ok = ok && apm(APM_SET_CFG, true, intf, 8);
++	}
++	ok = ok && sg_cmd(APM_GRAPH_PREPARE);
+ 	LOG("t=%u.%03u graph open/prepare: %s (maps %x %x)", T, ok ? "OK" : "FAILED", ring_map, pos_map);
+ 	return ok;
+ }
+ 
++/* ---------------------------------------------------------------- volcano speaker (fix160) */
++
++/*
++ * Nothing Phone 3a speaker: 2x TFA9873 (i2c13 0x34 = left "P", 0x35 = right "S", reset gpio 141/142, active high)
++ * on PRI MI2S (TLMM gpio15 sck, 16 sd0, 17 sd1, 18 ws, function i2s0_* = 2), 48 kHz 32-bit stereo, LPASS master.
++ * Clocks from PRM: LPASS + DCODEC HW votes, CLOCK_ID_PRI_MI2S_IBIT 0x100 at 3.072 MHz. Audio DMA SIDs 0x1001/0x1061.
++ * TFA settings: tfa98xx.cnt (docs/tfa/cnt_dump.txt) device list + "speaker" profile, rev 0x0b73 init from tfa_init.c.
++ */
++#define VTLMM(n)            (0x0F100000ull + 0x1000ull * (n))
++
++static bool vspk_up, vtfa_up;
++
++
++static void
++vtlmm_cfg(uint32_t gpio, uint32_t cfg, int out)
++{
++	volatile uint32_t *r = (volatile uint32_t *)ml_io_map(VTLMM(gpio), 0x1000);
++	if (r == NULL) {
++		return;
++	}
++	if (out >= 0) {
++		r[1] = out ? 2u : 0u;                       /* io: bit1 = out value */
++		mb();
++	}
++	r[0] = cfg;
++	mb();
++	LOG("t=%u.%03u gpio%u cfg %08x io %08x", T, gpio, r[0], r[1]);
++}
++
++static int
++tfa_rd(uint8_t a, uint8_t reg, uint16_t *v)
++{
++	uint8_t b[2] = { 0, 0 };
++	int e = sweet_i2c13_read(a, reg, b, 2);
++	*v = (uint16_t)((b[0] << 8) | b[1]);
++	return e;
++}
++
++/* bitfield 0xRRPL: register RR, position P, length L+1 */
++static int
++tfa_bf(uint8_t a, uint16_t bf, uint16_t val)
++{
++	uint8_t reg = (uint8_t)(bf >> 8), pos = (bf >> 4) & 0xF, len = (bf & 0xF) + 1;
++	uint16_t v = 0, m = (uint16_t)(((1u << len) - 1) << pos);
++	int e = tfa_rd(a, reg, &v);
++	v = (uint16_t)((v & ~m) | ((val << pos) & m));
++	return e | sweet_i2c13_write16(a, reg, v);
++}
++
++static int
++tfa_bfr(uint8_t a, uint8_t reg, uint8_t pos, uint8_t len, uint16_t val)
++{
++	return tfa_bf(a, (uint16_t)((reg << 8) | (pos << 4) | (len - 1)), val);
++}
++
++static int
++tfa_init_one(uint8_t a, int idx)
++{
++	/* the device list of tfa98xx.cnt: reg, pos, len, value (items 6..9 differ: the TDM slots) */
++	static const uint8_t dev[27][4] = {
++		{ 0x20, 12, 4, 2 }, { 0x21, 4, 5, 0x1f }, { 0x22, 2, 5, 0x1f }, { 0x20, 1, 4, 1 }, { 0x23, 3, 1, 1 },
++		{ 0x23, 4, 1, 0 }, { 0x26, 0, 4, 0 }, { 0x26, 4, 4, 1 }, { 0x26, 12, 4, 0 }, { 0x27, 0, 4, 1 },
++		{ 0x68, 0, 3, 3 }, { 0x68, 3, 2, 1 }, { 0x68, 5, 2, 2 }, { 0x02, 0, 4, 8 }, { 0x6f, 5, 1, 0 },
++		{ 0x85, 1, 1, 0 }, { 0x54, 10, 2, 3 }, { 0x73, 7, 2, 3 }, { 0xf9, 1, 1, 1 }, { 0x87, 9, 1, 0 },
++		{ 0x65, 0, 6, 1 }, { 0x5f, 6, 4, 6 }, { 0x74, 4, 5, 0x0b }, { 0x75, 8, 5, 0x10 }, { 0x76, 9, 6, 0x2e },
++		{ 0x70, 0, 4, 0x0a }, { 0x71, 12, 2, 1 } };
++	static const uint8_t slots_s[4] = { 1, 0, 1, 0 };   /* DEV 1 ("S", 0x35): items 6..9 */
++	/* "speaker" profile up to its type-11 marker */
++	static const uint8_t prof[7][4] = { { 0x02, 0, 4, 8 }, { 0x02, 5, 6, 0x31 }, { 0x00, 4, 1, 1 }, { 0x64, 14, 2, 0 },
++		{ 0x60, 14, 2, 0 }, { 0x62, 14, 2, 0 }, { 0xb1, 9, 1, 0 } };
++	static const uint8_t rev0b73[9][3] = { { 0x02, 0x06, 0x28 }, { 0x61, 0x01, 0x83 }, { 0x63, 0x00, 0x5a },
++		{ 0x6f, 0x00, 0x82 }, { 0x70, 0xa3, 0xeb }, { 0x73, 0x01, 0x87 }, { 0x83, 0x07, 0x1c }, { 0x85, 0x03, 0x80 },
++		{ 0xd5, 0x00, 0x4d } };
++	uint16_t rev = 0, fb = 0;
++	int e = tfa_rd(a, 0x03, &rev);
++	e |= tfa_bf(a, 0x0010, 1);                          /* I2CR: I2C reset (auto clear) */
++	IOSleep(5);
++	/* tfa9873_specific: unlock keys 1 and 2, the rev 0x0b73 settings, no FS sync */
++	e |= sweet_i2c13_write16(a, 0x0F, 0x5A6B);
++	e |= tfa_rd(a, 0xFB, &fb);
++	e |= sweet_i2c13_write16(a, 0xA0, (uint16_t)(fb ^ 0x005A));
++	if ((rev & 0xFFFF) == 0x0b73) {
++		for (unsigned i = 0; i < 9; i++) {
++			e |= sweet_i2c13_write16(a, rev0b73[i][0], (uint16_t)((rev0b73[i][1] << 8) | rev0b73[i][2]));
++		}
++	}
++	e |= tfa_bf(a, 0x0480, 0);                          /* FSSYNCEN */
++	for (unsigned i = 0; i < 27; i++) {
++		uint8_t v = dev[i][3];
++		if (idx == 1 && i >= 6 && i <= 9) {
++			v = slots_s[i - 6];
++		}
++		e |= tfa_bfr(a, dev[i][0], dev[i][1], dev[i][2], v);
++	}
++	for (unsigned i = 0; i < 7; i++) {
++		e |= tfa_bfr(a, prof[i][0], prof[i][1], prof[i][2], prof[i][3]);
++	}
++	/* fix165: Android's config registers while it plays (0x34, 0x35) */
++	static const uint16_t snap[][3] = { { 0x02, 0x0628, 0x0628 }, { 0x04, 0x0240, 0x0240 }, { 0x05, 0x1000, 0x1000 }, { 0x20, 0x2883, 0x2883 }, { 0x21, 0xc1f0, 0xc1f0 }, { 0x22, 0x047c, 0x047c }, { 0x23, 0x000b, 0x000b }, { 0x24, 0x0000, 0x0000 }, { 0x25, 0x0000, 0x0000 }, { 0x26, 0x0010, 0x1001 }, { 0x27, 0x0001, 0x0000 }, { 0x4c, 0x00e9, 0x00e9 }, { 0x50, 0x8091, 0x8091 }, { 0x51, 0x0000, 0x0000 }, { 0x52, 0x17d0, 0x17d0 }, { 0x53, 0x002e, 0x002e }, { 0x54, 0x0cd8, 0x0cd8 }, { 0x55, 0x00e0, 0x00e0 }, { 0x56, 0x0001, 0x0001 }, { 0x57, 0x07ff, 0x07ff }, { 0x58, 0x0200, 0x0200 }, { 0x59, 0x0001, 0x0001 }, { 0x5f, 0x0180, 0x0180 }, { 0x60, 0x0040, 0x0040 }, { 0x61, 0x0183, 0x0183 }, { 0x62, 0x2040, 0x2040 }, { 0x63, 0x005a, 0x005a }, { 0x64, 0x0040, 0x0040 }, { 0x65, 0x0541, 0x0541 }, { 0x66, 0x0704, 0x0704 }, { 0x67, 0x00b0, 0x00b0 }, { 0x68, 0x07cb, 0x07cb }, { 0x6a, 0x0005, 0x0005 }, { 0x6c, 0x0015, 0x0015 }, { 0x6e, 0x0000, 0x0004 }, { 0x6f, 0x0082, 0x0082 }, { 0x70, 0xa3ea, 0xa3ea }, { 0x71, 0x107e, 0x107e }, { 0x72, 0x0004, 0x0004 }, { 0x73, 0x0187, 0x0187 }, { 0x74, 0x50b8, 0x50b8 }, { 0x75, 0x9028, 0x9028 }, { 0x76, 0x5cf4, 0x5cf4 }, { 0x83, 0x071c, 0x071c }, { 0x84, 0x0211, 0x0211 }, { 0x85, 0x0380, 0x0380 }, { 0x87, 0x000a, 0x000a }, { 0x8c, 0x0210, 0x0210 }, { 0x8d, 0x0380, 0x0380 }, { 0x8f, 0x000a, 0x000a } };
++	for (unsigned i = 0; i < sizeof(snap) / sizeof(snap[0]); i++) {
++		e |= sweet_i2c13_write16(a, (uint8_t)snap[i][0], snap[i][idx == 1 ? 2 : 1]);
++	}
++	LOG("t=%u.%03u tfa %02x: rev %04x init %d", T, a, rev, e);
++	return e;
++}
++
++/* power up / down both amps (the I2S clocks must run: their PLL locks to BCK) */
++static void
++tfa_power(bool on)
++{
++	static const uint8_t amps[2] = { 0x34, 0x35 };
++	for (unsigned k = 0; k < 2; k++) {
++		uint8_t a = amps[k];
++		int e = 0;
++		if (on) {
++			e |= tfa_bf(a, 0x0000, 0);                  /* PWDN 0 */
++			e |= tfa_bf(a, 0x0120, 1);                  /* MANSCONF 1 */
++			uint16_t st = 0, s10 = 0, s11 = 0;
++			for (unsigned t = 0; t < 50; t++) {
++				tfa_rd(a, 0x10, &s10);
++				if (s10 & (1u << 6)) {                  /* CLKS */
++					break;
++				}
++				IOSleep(2);
++			}
++			e |= tfa_bf(a, 0x0030, 1);                  /* AMPE 1 */
++			IOSleep(10);
++			tfa_rd(a, 0x10, &s10);
++			tfa_rd(a, 0x11, &s11);
++			tfa_rd(a, 0x14, &st);
++			LOG("t=%u.%03u tfa %02x on: %d stat10 %04x stat11 %04x manstate %u tdmstat %u", T, a, e, s10, s11,
++			    (st >> 3) & 0xF, st & 7);
++			e |= tfa_bf(a, 0x0040, 1);                  /* fix165: DCA, as Android (reg 0 = 0x4218) */
++		} else {
++			e |= tfa_bf(a, 0x0030, 0);
++			e |= tfa_bf(a, 0x0000, 1);
++			LOG("t=%u.%03u tfa %02x off: %d", T, a, e);
++		}
++	}
++	if (on) {                                       /* fix165: the state once audio flows */
++		IOSleep(200);
++		for (unsigned k = 0; k < 2; k++) {
++			uint16_t r[8] = { 0 };
++			static const uint8_t rr[8] = { 0x00, 0x01, 0x02, 0x05, 0x10, 0x11, 0x13, 0x14 };
++			for (unsigned i = 0; i < 8; i++) {
++				tfa_rd(amps[k], rr[i], &r[i]);
++			}
++			LOG("t=%u.%03u fix165 tfa %02x: 00=%04x 01=%04x 02=%04x 05=%04x 10=%04x 11=%04x 13=%04x 14=%04x "
++			    "(android 4218 8004 0628 1000 0056 e042 850f 0d49)", T, amps[k], r[0], r[1], r[2], r[3], r[4], r[5],
++			    r[6], r[7]);
++		}
++	}
++}
++
++static bool
++volc_speaker_bringup(void)
++{
++	uint32_t dw[9];
++	bool ok;
++
++	/* 1. PRM: LPASS core + DCODEC HW votes, PRI MI2S bit clock 48000 * 2 * 32 */
++	dw[0] = 2; dw[1] = 0x08001032; dw[2] = 4; dw[3] = 0; dw[4] = 1;
++	ok = prm(dw, 5);
++	dw[4] = 2;
++	ok = prm(dw, 5) && ok;
++	dw[0] = 2; dw[1] = 0x0800102C; dw[2] = 20; dw[3] = 0; dw[4] = 1;
++	dw[5] = 0x100; dw[6] = 3072000; dw[7] = 1; dw[8] = 0;
++	ok = prm(dw, 9) && ok;
++	LOG("t=%u.%03u volcano PRM votes + MI2S clock: %s", T, ok ? "OK" : "FAILED");
++	/* 2. MI2S pins: function 2, 8 mA, no pull (cfg = func << 2 | (mA / 2 - 1) << 6) */
++	for (uint32_t g = 15; g <= 18; g++) {
++		vtlmm_cfg(g, (2u << 2) | (3u << 6), -1);
++	}
++	/* 3. amp resets (gpio 141/142, active high): pulse, then low */
++	vtlmm_cfg(141, 0x200, 1);
++	vtlmm_cfg(142, 0x200, 1);
++	IOSleep(2);
++	vtlmm_cfg(141, 0x200, 0);
++	vtlmm_cfg(142, 0x200, 0);
++	IOSleep(5);
++	/* 4. audio DMA stream IDs (spf_core_platform iommus 0x1001, 0x1061) pass addresses through */
++	bool s1 = topaz_smmu_identity(0x1001, 0, "audio");
++	bool s2 = topaz_smmu_identity(0x1061, 0, "audio2");
++	LOG("t=%u.%03u audio SMMU %d %d", T, s1, s2);
++	/* 5. the amps */
++	int e = sweet_i2c13_init();
++	if (e == 0) {
++		e = tfa_init_one(0x34, 0) | tfa_init_one(0x35, 1);
++	}
++	vtfa_up = e == 0;
++	vspk_up = ok;
++	codec_up = true;
++	LOG("t=%u.%03u volcano speaker bring-up: prm %d tfa %d", T, ok, e);
++	return true;
++}
++
++/* fix167: PRI MI2S bit clock 3.072 MHz from PRM, again before every graph start */
++static bool
++volc_clk(void)
++{
++	uint32_t dw[9] = { 2, 0x0800102C, 20, 0, 1, 0x100, 3072000, 1, 0 };
++	bool ok = prm(dw, 9);
++	LOG("t=%u.%03u fix167 MI2S clock: %s", T, ok ? "OK" : "FAILED");
++	return ok;
++}
++
+ /* boot-arg adsp_tone=N: N seconds of 1 kHz from the speaker, once the codec is up */
+ static void
+ tone_test(unsigned seconds)
+ {
+-	const uint32_t frames = 48000, bytes = frames * 4;  /* 1 s, a whole number of 1 kHz periods */
++	const uint32_t frames = 48000, bytes = frames * (volc ? 8 : 4);  /* 1 s, a whole number of 1 kHz periods */
+ 	uint64_t ring_pa = 0, pos_pa = 0;
+ 	int16_t *ring = (int16_t *)topaz_pool_alloc(bytes, &ring_pa);
+ 	volatile uint32_t *pos = (volatile uint32_t *)topaz_pool_alloc(0x1000, &pos_pa);
+ 	/* sin(2 pi k / 48) * 0.1 * 32767, one period */
++	/* fix164: volcano 0.7 of full scale */
+ 	static const int16_t q[13] = { 0, 428, 848, 1253, 1638, 1997, 2317, 2604, 2838, 3020, 3165, 3240, 3277 };
++	static const int16_t qv[13] = { 0, 2994, 5937, 8778, 11468, 13963, 16219, 18197, 19864, 21191, 22155, 22741, 22937 };
+ 
+ 	if (ring == NULL || pos == NULL) {
+ 		LOG("tone: no pool memory");
+@@ -1604,33 +1941,66 @@ tone_test(unsigned seconds)
+ 	}
+ 	for (uint32_t f = 0; f < frames; f++) {
+ 		uint32_t k = f % 48, a = k % 24;
+-		int16_t v = a <= 12 ? q[a] : q[24 - a];
++		int16_t v = a <= 12 ? (volc ? qv : q)[a] : (volc ? qv : q)[24 - a];
++		if (volc) {                                     /* fix171: tone at 0.3 of full scale (table is 0.7) */
++			v = (int16_t)((int32_t)v / 10);         /* fix172: 0.3 amplitude still sounded full: 0.07 (-20 dB) */
++		}
+ 		v = k < 24 ? v : (int16_t)-v;
+-		ring[2 * f] = v;
+-		ring[2 * f + 1] = v;
++		if (volc) {
++			((int32_t *)ring)[2 * f] = (int32_t)v << 16;
++			((int32_t *)ring)[2 * f + 1] = (int32_t)v << 16;
++		} else {
++			ring[2 * f] = v;
++			ring[2 * f + 1] = v;
++		}
+ 	}
+ 	mb();
+-	if (!graph_open(ring_pa, bytes, pos_pa) || !sg_cmd(APM_GRAPH_START)) {
++	if (!graph_open(ring_pa, bytes, pos_pa)) {
+ 		LOG("tone: graph failed");
+ 		return;
+ 	}
+-	if (!ports_up) {
+-		ports_and_pa();
+-		ports_up = true;
++	if (volc) {
++		(void)volc_clk();
+ 	}
+-	amp_on(true);
+-	lw(RX_MACRO + 0x514, (uint32_t)vol_db & 0xFF);
+-	lw(RX_MACRO + 0x518, 0x04);
+-	lw(RX_MACRO + 0x500, 0x24);                         /* RX2 path on */
+-	LOG("t=%u.%03u tone: playing %u s at %d dB", T, seconds, vol_db);
++	if (!sg_cmd(APM_GRAPH_START)) {
++		LOG("tone: graph start failed");
++		return;
++	}
++	if (volc) {
++		IOSleep(20);                                    /* the I2S clocks run now */
++		tfa_power(true);
++	} else {
++		if (!ports_up) {
++			ports_and_pa();
++			ports_up = true;
++		}
++		amp_on(true);
++		lw(RX_MACRO + 0x514, (uint32_t)vol_db & 0xFF);
++		lw(RX_MACRO + 0x518, 0x04);
++		lw(RX_MACRO + 0x500, 0x24);                         /* RX2 path on */
++	}
++	LOG("t=%u.%03u tone: playing %u s at %d dB (variant %u)", T, seconds, vol_db, gvar);
++	unsigned nextlog = 300;
+ 	for (unsigned t = ms(); ms() - t < seconds * 1000;) {
+ 		if (!glink_poll()) {
+ 			IOSleep(2);
+ 		}
++		if (volc && ms() - t >= nextlog) {              /* fix166 */
++			nextlog += 700;
++			uint16_t a0 = 0, a11 = 0, a14 = 0, b0 = 0, b11 = 0, b14 = 0;
++			tfa_rd(0x34, 0x00, &a0); tfa_rd(0x34, 0x11, &a11); tfa_rd(0x34, 0x14, &a14);
++			tfa_rd(0x35, 0x00, &b0); tfa_rd(0x35, 0x11, &b11); tfa_rd(0x35, 0x14, &b14);
++			LOG("t=%u.%03u fix166 v%u: 34 %04x %04x %04x | 35 %04x %04x %04x (android 4218 e042 0d49) pos %u", T,
++			    gvar, a0, a11, a14, b0, b11, b14, pos[1]);
++		}
+ 	}
+ 	LOG("t=%u.%03u tone: DSP position frame %u index %u", T, pos[0], pos[1]);
+-	amp_on(false);
+-	lw(RX_MACRO + 0x500, 0x04);
++	if (volc) {
++		tfa_power(false);
++	} else {
++		amp_on(false);
++		lw(RX_MACRO + 0x500, 0x04);
++	}
+ 	(void)sg_cmd(APM_GRAPH_STOP);
+ 	(void)sg_cmd(APM_GRAPH_CLOSE);
+ 	LOG("t=%u.%03u tone: stopped", T);
+@@ -1654,6 +2024,8 @@ static uint8_t *ring;
+ static volatile uint32_t *pos_buf;
+ static uint64_t ring_pa, pos_pa;
+ static bool stream_ready, stream_ran;
++static uint32_t rb = RING_BYTES, lead = LEAD_BYTES, fsz = 4;   /* fix163: ring bytes, lead, bytes a frame */
++static volatile uint32_t vgain = 45875;                        /* fix163: volcano software gain, Q16 */
+ static volatile bool playing;
+ static volatile uint32_t write_off;
+ static volatile uint64_t last_write;            /* mach_absolute_time() */
+@@ -1665,20 +2037,35 @@ static bool stream_wake_flag;
+ static bool
+ stream_open(void)
+ {
+-	ring = (uint8_t *)topaz_pool_alloc(RING_BYTES, &ring_pa);
++	if (volc) {                                     /* fix163: 32-bit frames */
++		fsz = 8;
++		rb = 48000u * 8;
++		lead = 48u * 8 * 40;
++	}
++	ring = (uint8_t *)topaz_pool_alloc(rb, &ring_pa);
+ 	pos_buf = (volatile uint32_t *)topaz_pool_alloc(0x1000, &pos_pa);
+ 	stream_lock = IOLockAlloc();
+ 	if (ring == NULL || pos_buf == NULL || stream_lock == NULL) {
+ 		LOG("stream: no memory");
+ 		return false;
+ 	}
+-	stream_ready = graph_open(ring_pa, RING_BYTES, pos_pa);
++	stream_ready = graph_open(ring_pa, rb, pos_pa);
+ 	return stream_ready;
+ }
+ 
+ static void
+ apply_volume(void)
+ {
++	if (volc) {                                     /* fix163: software gain, eighths of a dB under full scale */
++		static const uint32_t fr[8] = { 65536, 64600, 63677, 62767, 61870, 60986, 60115, 59256 };
++		uint32_t e = vol_below, g = fr[e % 8];
++		for (uint32_t d = e / 8; d > 0 && g != 0; d--) {
++			g = (g * 58409u) >> 16;                     /* -1 dB */
++		}
++		vgain = vol_muted || e >= 8 * 90 ? 0 : (g * 45875u) >> 16;   /* fix171: system sound at 0.7 */
++		vol_applied = vol_gen;
++		return;
++	}
+ 	int db = vol_muted ? -84 : vol_db - (int)(vol_below / 8);
+ 	if (db < -84) {
+ 		db = -84;
+@@ -1693,11 +2080,22 @@ stream_start(void)
+ 	if (stream_ran) {
+ 		(void)sg_cmd(APM_GRAPH_PREPARE);
+ 	}
++	if (volc) {
++		(void)volc_clk();                       /* fix167 */
++	}
+ 	if (!sg_cmd(APM_GRAPH_START)) {
+ 		LOG("stream: start failed");
+ 		return;
+ 	}
+ 	stream_ran = true;
++	if (volc) {                                     /* fix163 */
++		apply_volume();
++		IOSleep(20);                                /* the I2S clocks run now */
++		tfa_power(true);
++		playing = true;
++		LOG("t=%u.%03u stream: playing (gain %u)", T, vgain);
++		return;
++	}
+ 	if (!ports_up) {
+ 		ports_and_pa();
+ 		ports_up = true;
+@@ -1714,13 +2112,21 @@ static void
+ stream_stop(void)
+ {
+ 	playing = false;
++	if (volc) {                                     /* fix163 */
++		tfa_power(false);
++		(void)sg_cmd(APM_GRAPH_STOP);
++		bzero(ring, rb);
++		LOG("t=%u.%03u stream: stopped (%llu frames in, %llu dropped, %llu underruns)", T, frames_in,
++		    frames_dropped, underruns);
++		return;
++	}
+ 	lw(RX_MACRO + 0x514, (uint32_t)-84 & 0xFF);         /* mute first, then the amp: no pop */
+ 	IOSleep(30);
+ 	amp_on(false);
+ 	IOSleep(10);
+ 	lw(RX_MACRO + 0x500, 0x04);
+ 	(void)sg_cmd(APM_GRAPH_STOP);
+-	bzero(ring, RING_BYTES);
++	bzero(ring, rb);
+ 	LOG("t=%u.%03u stream: stopped (%llu frames in, %llu dropped, %llu underruns)", T, frames_in, frames_dropped,
+ 	    underruns);
+ }
+@@ -1753,32 +2159,44 @@ topaz_audio_write(const int16_t *frames, uint32_t count)
+ 		return 0;
+ 	}
+ 	IOLockLock(stream_lock);
+-	uint32_t bytes = MIN(count * 4, RING_BYTES / 2);
+-	uint32_t r = playing ? (pos_buf[1] % RING_BYTES) & ~3u : 0;
++	const uint32_t fm = ~(fsz - 1);
++	uint32_t bytes = MIN(count * fsz, rb / 2);
++	uint32_t r = playing ? (pos_buf[1] % rb) & fm : 0;
+ 	uint32_t w = write_off;
+-	uint32_t ahead = (w + RING_BYTES - r) % RING_BYTES;
+-	if (!playing || ahead > RING_BYTES / 2) {           /* not started yet, or the DSP passed us */
++	uint32_t ahead = (w + rb - r) % rb;
++	if (!playing || ahead > rb / 2) {                   /* not started yet, or the DSP passed us */
+ 		if (playing) {
+ 			underruns++;
+ 		}
+-		w = (r + LEAD_BYTES) % RING_BYTES;
+-		ahead = LEAD_BYTES;
++		w = (r + lead) % rb;
++		ahead = lead;
+ 	}
+-	if (ahead + bytes > RING_BYTES - 4096) {            /* too far ahead: drop the rest */
+-		uint32_t room = RING_BYTES - 4096 > ahead ? (RING_BYTES - 4096 - ahead) & ~3u : 0;
+-		frames_dropped += (bytes - room) / 4;
++	if (ahead + bytes > rb - 4096) {                    /* too far ahead: drop the rest */
++		uint32_t room = rb - 4096 > ahead ? (rb - 4096 - ahead) & fm : 0;
++		frames_dropped += (bytes - room) / fsz;
+ 		bytes = room;
+ 	}
+-	uint32_t n1 = MIN(bytes, RING_BYTES - w);
+-	memcpy(ring + w, frames, n1);
+-	memcpy(ring, (const uint8_t *)frames + n1, bytes - n1);
++	if (fsz == 8) {                                     /* fix163: volcano, 32-bit samples with the gain */
++		const int64_t g = vgain;
++		uint32_t o = w;
++		for (uint32_t i = 0; i < bytes / 8; i++) {
++			int32_t *d = (int32_t *)(ring + o);
++			d[0] = (int32_t)(((int64_t)frames[2 * i] << 16) * g >> 16);
++			d[1] = (int32_t)(((int64_t)frames[2 * i + 1] << 16) * g >> 16);
++			o = (o + 8) % rb;
++		}
++	} else {
++		uint32_t n1 = MIN(bytes, rb - w);
++		memcpy(ring + w, frames, n1);
++		memcpy(ring, (const uint8_t *)frames + n1, bytes - n1);
++	}
+ 	/* silence after the data: when iOS stops writing the DSP must not replay the ring (a click at the end) */
+-	uint32_t z = (w + bytes) % RING_BYTES, zl = 2 * LEAD_BYTES, z1 = MIN(zl, RING_BYTES - z);
++	uint32_t z = (w + bytes) % rb, zl = 2 * lead, z1 = MIN(zl, rb - z);
+ 	bzero(ring + z, z1);
+ 	bzero(ring, zl - z1);
+ 	mb();
+-	write_off = (w + bytes) % RING_BYTES;
+-	frames_in += bytes / 4;
++	write_off = (w + bytes) % rb;
++	frames_in += bytes / fsz;
+ 	last_write = mach_absolute_time();
+ 	IOLockUnlock(stream_lock);
+ 	if (!playing) {
+@@ -1801,6 +2219,39 @@ topaz_audio_volume(uint32_t below, uint32_t muted)
+ #include <sys/uio.h>
+ #include <sys/ioccom.h>
+ #include <miscfs/devfs/devfs.h>
++#include <sys/vnode.h>
++
++/* fix168: which audio plug-in paths exist */
++static void
++hal_check(void)
++{
++	static const char *const paths[] = {
++		"/System/Library/Audio/Plug-Ins/HAL",
++		"/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
++		"/Library/Audio/Plug-Ins/HAL",
++		"/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
++		"/private/var/jb/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver",
++		"/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver/RedwoodAudio",
++		"/System/Library/Frameworks/CoreAudio.framework",
++		"/usr/sbin/mediaserverd",
++		"/usr/libexec/audiomxd",
++		"/System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist",
++		"/System/Library/PrivateFrameworks/AudioServerDriver.framework",
++		"/System/Library/PrivateFrameworks/AudioServerApplication.framework",
++	};
++	uint32_t mask = 0;                                  /* fix169: one bit a path, repeated (ramoops loses lines) */
++	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++		vnode_t vp = NULLVP;
++		int e = vnode_lookup(paths[i], 0, &vp, vfs_context_kernel());
++		if (e == 0) {
++			mask |= 1u << i;
++			vnode_put(vp);
++		}
++	}
++	for (int k = 0; k < 8; k++) {
++		LOG("@@H@@ halmask %04x @@H@@", mask);
++	}
++}
+ 
+ struct topaz_audio_volume_arg { uint32_t below, muted; };
+ #define TOPAZ_AUDIO_SET_VOLUME  _IOW('r', 1, struct topaz_audio_volume_arg)
+@@ -1856,10 +2307,17 @@ topaz_audio_dev_alias(int major __unused)
+ {
+ }
+ 
++/* fix170: security/mac_vfs.c lets every process (sandboxed mediaserverd) use this device */
++extern "C" int topaz_audio_major;
++int topaz_audio_major = -1;
++
+ static void
+ audio_dev_init(void)
+ {
+ 	int major = cdevsw_add(-1, &ta_cdevsw);
++	if (major >= 0) {
++		topaz_audio_major = major;
++	}
+ 	if (major < 0) {
+ 		LOG("/dev/topaz-audio: no major");
+ 		return;
+@@ -1884,6 +2342,25 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		LOG("no SoC mappings (see TopazModem)");
  		goto out;
  	}
@@ -6035,7 +6822,7 @@ index 6bfe1a2..c5dc46f 100644
  	part = topaz_smem_partition(0, ADSP_PID);
  	LOG("apps<->adsp SMEM partition %p", part);
  	if (part == NULL) {
-@@ -1900,13 +2009,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1900,13 +2377,16 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	*stop_entry = 0;
@@ -6053,7 +6840,7 @@ index 6bfe1a2..c5dc46f 100644
  	if ((st & 3) != 2) {
  		LOG("ADSP did not report READY (slave-kernel %08x)", st);
  		crash_reason();
-@@ -1916,13 +2028,15 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1916,13 +2396,27 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  		goto out;
  	}
  	glink_register(QCHAN, qrtr_rx);
@@ -6065,23 +6852,40 @@ index 6bfe1a2..c5dc46f 100644
  		gpr_poll();
 -		stream_poll();
 -		if (spf_state == 1 && !codec_tried) {
-+		if (!volc) {
-+			stream_poll();
++		stream_poll();                          /* fix163: volcano too */
++		if (volc && spf_state == 1 && !codec_tried) {     /* fix160 */
++			uint32_t tone = 0;
++			codec_tried = true;
++			gvar = 0;
++			if (volc_speaker_bringup()) {
++				if (PE_parse_boot_argn("adsp_tone", &tone, sizeof(tone)) && tone != 0) {
++					gvar = 0;
++					tone_test(MIN(tone, 10u));
++				}
++				if (stream_open()) {            /* fix163 */
++					audio_dev_init();
++				}
++			}
 +		}
 +		if (!volc && spf_state == 1 && !codec_tried) {
  			uint32_t tone = 0;
  			codec_tried = true;
  			(void)PE_parse_boot_argn("adsp_vol", &vol_db, sizeof(vol_db));
-@@ -1940,7 +2054,7 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -1940,7 +2434,12 @@ topaz_audio_thread(void *arg __unused, wait_result_t wr __unused)
  			crash_reason();
  			break;
  		}
 -		if (ms() - last_status >= 60000) {
++		static bool hal_done;
++		if (volc && !hal_done && ms() > 60000) {        /* fix168 */
++			hal_done = true;
++			hal_check();
++		}
 +		if (ms() - last_status >= (volc && ms() < 120000 ? 10000u : 60000u)) {
  			last_status = ms();
  			LOG("t=%u.%03u status: slave-kernel %08x, qrtr node %x hello %u, %u services, %u lookups, pd-mapper %u, "
  			    "SPF %d", T, *adsp_state, q_node, q_hello_rx, q_services, q_lookups, q_pdreqs, (int)spf_state);
-@@ -1970,6 +2084,11 @@ topaz_audio_init(void)
+@@ -1970,6 +2469,11 @@ topaz_audio_init(void)
  		return;
  	}
  	started = true;
@@ -14551,10 +15355,10 @@ index 8aa0c2f..9f0aac6 100644
  #endif
 diff --git a/iokit/Kernel/arm/VolcanoAdreno.cpp b/iokit/Kernel/arm/VolcanoAdreno.cpp
 new file mode 100644
-index 0000000..4927e79
+index 0000000..1615376
 --- /dev/null
 +++ b/iokit/Kernel/arm/VolcanoAdreno.cpp
-@@ -0,0 +1,2639 @@
+@@ -0,0 +1,2771 @@
 +/*
 + * volcano: Adreno 810 (gen8_3_0, chip id 0x44010000) bring-up, step 1: a probe.
 + *
@@ -16726,7 +17530,7 @@ index 0000000..4927e79
 +extern "C" bool
 +volcano_rg_parameter(uint32_t which, uint64_t *value)
 +{
-+	uint32_t chip = 0x44030000, gmem = 0x100000;
++	uint32_t chip = 0x44030000, gmem = 0xa0000;       /* A810 GMEM: CCU colour cache (128K) works up to offset 0x80000 (log430) */
 +	PE_parse_boot_argn("vchipid", &chip, sizeof(chip));
 +	PE_parse_boot_argn("vgmem", &gmem, sizeof(gmem));
 +	switch (which) {
@@ -16983,6 +17787,138 @@ index 0000000..4927e79
 +	}
 +	IOLockUnlock(rg_lock);
 +	return ok ? 0 : -3;
++}
++
++/* kern.sweet_gpu_test: the boot A2D solid fill (known good), now on the RG ring after Mesa ran, 16x16 into memb + 0x2000.
++ * mode bit0 tiled dest (TILE6_3 like Mesa), bit1 Mesa's RB_CCU_CACHE_CNTL 0x006800a8 first, bit2 regs via CP_NON_CONTEXT_REG_BUNCH,
++ * bit3 pitch 256 B (Mesa's) instead of 64 B. out[0..7] = first 8 px, out[8] = changed px count, out[9] = status */
++extern "C" int
++volcano_rg_selftest(uint32_t mode, uint32_t *out, const uint32_t *pairs, uint32_t npairs)
++{
++	if (npairs > 512) {
++		npairs = 512;
++	}
++	if (!rg_ready || memb.va == NULL) {
++		return -1;
++	}
++	IOLockLock(rg_lock);
++	for (int spin = 0; rg_ring_free() < 160 + 2 * npairs && spin < 20000; spin++) {
++		IODelay(100);
++	}
++	if (rg_ring_free() < 160 + 2 * npairs) {
++		IOLockUnlock(rg_lock);
++		return -2;
++	}
++	volatile uint32_t *m = (volatile uint32_t *)memb.va;
++	volatile uint32_t *px = m + 0x800;                      /* memb + 0x2000, 0x1000 bytes */
++	for (int i = 0; i < 0x400; i++) {
++		px[i] = 0x11111111;
++	}
++	sweet_dcache_flush((vm_offset_t)memb.va + 0x2000, 0x1000);
++	const uint32_t fmt = 0x30;
++	const uint32_t blit = (1u << 7) | (fmt << 8) | (0xfu << 20);
++	const uint64_t dst = memb.iova + 0x2000;
++	const uint32_t pitch = (mode & 8) ? 256 : 64;
++	uint32_t regs[][2] = {
++		{ 0x8c00, blit }, { 0x8500, blit }, { 0xb2d2, 0x20000000 }, { 0xa9bf, (fmt << 3) | (0xfu << 12) }, { 0x8c01, 0 },
++		{ 0x8c17, fmt | ((mode & 1) ? 0x300 : 0) }, { 0x8c18, (uint32_t)dst }, { 0x8c19, (uint32_t)(dst >> 32) }, { 0x8c1a, pitch >> 6 },
++		{ 0x8c2c, 0xff }, { 0x8c2d, 0x80 }, { 0x8c2e, 0x40 }, { 0x8c2f, 0xff },
++		{ 0x8501, 0 }, { 0x8502, 0 }, { 0x8503, 0 }, { 0x8504, 0 }, { 0x8505, 0 }, { 0x8506, 15 | (15 << 16) },
++	};
++	const uint32_t nr = sizeof(regs) / sizeof(regs[0]);
++	rg_emit(pkt7(23, 1));
++	rg_emit((1u << 31) | (1u << 27) | 1);
++	if (mode & 2) {
++		rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (0x88e5u << 8) | (pm4_parity(0x88e5) << 27));
++		rg_emit(0x006800a8);
++	}
++	if (mode & 0x10000) {                                   /* caller-supplied raw PM4 dwords */
++		for (uint32_t i = 0; i < 2 * npairs; i++) {
++			rg_emit(pairs[i]);
++		}
++		npairs = 0;
++	}
++	for (uint32_t i = 0; i < npairs; i++) {                 /* caller-supplied register restores (bisect Mesa leftovers) */
++		uint32_t r = pairs[2 * i] & 0xffff;
++		rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (r << 8) | (pm4_parity(r) << 27));
++		rg_emit(pairs[2 * i + 1]);
++	}
++	rg_emit(pkt7(0x65, 1));
++	rg_emit(12);
++	if (mode & 4) {
++		rg_emit(pkt7(0x5d, 2 + 2 * nr));
++		rg_emit(1);
++		rg_emit(0);
++		for (uint32_t i = 0; i < nr; i++) {
++			rg_emit(regs[i][0]);
++			rg_emit(regs[i][1]);
++		}
++	} else {
++		for (uint32_t i = 0; i < nr; i++) {
++			rg_emit(0x40000000u | 1 | (pm4_parity(1) << 7) | (regs[i][0] << 8) | (pm4_parity(regs[i][0]) << 27));
++			rg_emit(regs[i][1]);
++		}
++	}
++	rg_emit(pkt7(0x2c, 1)); rg_emit(3);                     /* CP_BLIT BLIT_OP_SCALE */
++	rg_emit(pkt7(0x46, 1)); rg_emit(0x21);
++	rg_emit(pkt7(0x46, 1)); rg_emit(0x31);
++	rg_emit(pkt7(0x26, 0));
++	if (++rg_seqno == 0) {
++		rg_seqno = 1;
++	}
++	uint32_t fence = rg_seqno;
++	rg_emit(pkt7(61, 3));
++	rg_emit((uint32_t)(memb.iova + 0x200));
++	rg_emit((uint32_t)((memb.iova + 0x200) >> 32));
++	rg_emit(fence);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	sweet_dcache_clean((vm_offset_t)rbb.va, (unsigned)rbb.size);
++	g_wr(R_CP_RB_WPTR, rb_wptr & (RG_RBN - 1));
++	int ok = 0;
++	for (int spin = 0; spin < 2000; spin++) {
++		sweet_dcache_flush((vm_offset_t)memb.va + 0x200, 64);
++		if ((int32_t)(m[0x80] - fence) >= 0) {
++			ok = 1;
++			break;
++		}
++		IODelay(50);
++	}
++	sweet_dcache_flush((vm_offset_t)memb.va + 0x2000, 0x1000);
++	uint32_t chg = 0;
++	for (int i = 0; i < 0x400; i++) {
++		chg += px[i] != 0x11111111;
++	}
++	for (int k = 0; k < 8; k++) {
++		out[k] = px[k];
++	}
++	out[8] = chg;
++	IOLockUnlock(rg_lock);
++	return ok ? 0 : -3;
++}
++
++/* kern.sweet_gpu_regs: MMIO reads (BR aperture) of 0x8000-0x8fff, 0x9000-0x9fff, 0xa800-0xafff, 0xb000-0xb3ff, GPU idle only */
++extern "C" int
++volcano_rg_regs(uint32_t *out, uint32_t n)
++{
++	static const uint32_t rng[][2] = { { 0x8000, 0x1000 }, { 0x9000, 0x1000 }, { 0xa800, 0x800 }, { 0xb000, 0x400 } };
++	if (!rg_ready || n < 0x2c00) {
++		return -1;
++	}
++	IOLockLock(rg_lock);
++	if ((g_rd(R_RBBM_STATUS) & ~1u) != 0) {
++		IOLockUnlock(rg_lock);
++		return -2;
++	}
++	aperture(PIPE_BR);
++	uint32_t k = 0;
++	for (uint32_t r = 0; r < 4; r++) {
++		for (uint32_t i = 0; i < rng[r][1]; i++) {
++			out[k++] = g_rd(rng[r][0] + i);
++		}
++	}
++	aperture(0);
++	IOLockUnlock(rg_lock);
++	return (int)k;
 +}
 +
 +extern "C" void volcano_rg_stop(void) { rg_ready = false; }
@@ -17560,10 +18496,16 @@ index 9fd1cb9..8734854 100644
  #if !VMAPPLE && !defined(SWEET)
  	MOV64   x1, SCTLR_EL1_DEFAULT
 diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
-index 9429767..b476cbd 100644
+index 9429767..8c664d4 100644
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
-@@ -14,11 +14,11 @@
+@@ -10,15 +10,17 @@
+ #if defined(SWEET)
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
++#include <kern/sched_prim.h>
++#include <kern/processor.h>
+ 
  #if defined(TOPAZ_4K)
  static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x5c000000;  /* topaz splash */
  #else
@@ -17577,7 +18519,7 @@ index 9429767..b476cbd 100644
  #define EARLY_STRIDE (4320u / 4)
  #define EARLY_SCALE 2u
  #define EARLY_CELL_W (8u * EARLY_SCALE)
-@@ -43,9 +43,87 @@ sweet_early_clear_row(void)
+@@ -43,9 +45,87 @@ sweet_early_clear_row(void)
  	}
  }
  
@@ -17665,7 +18607,7 @@ index 9429767..b476cbd 100644
  	if (early_disabled) {
  		return;
  	}
-@@ -93,6 +171,9 @@ sweet_early_string(const char *s)
+@@ -93,6 +173,9 @@ sweet_early_string(const char *s)
  void
  sweet_early_mark(unsigned int stage, const char *label)
  {
@@ -17675,7 +18617,7 @@ index 9429767..b476cbd 100644
  	if (early_disabled || stage > 20) {
  		return;
  	}
-@@ -133,6 +214,9 @@ void
+@@ -133,6 +216,9 @@ void
  sweet_early_relocate(uint64_t base)
  {
  	sweet_early_mark(8, "leaving bootstrap TTBR0");
@@ -17685,6 +18627,31 @@ index 9429767..b476cbd 100644
  	early_fb = (volatile uint32_t *)(uintptr_t)base;
  	__asm__ volatile("dsb sy" ::: "memory");
  	sweet_early_mark(9, "kernel framebuffer VA live");
+@@ -145,3 +231,24 @@ sweet_early_disable(void)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ #endif /* SWEET */
++
++/*
++ * kern.sweet_bind (bsd/dev/sweet_cpufreq.c): the calling thread runs on that CPU only (-1: anywhere
++ * again). backboardd's CoreAnimation render thread asks for a big core (eagl.c): the scheduler here
++ * knows nothing of big and little cores, and frames drawn on an A520 took twice as long.
++ */
++int
++sweet_bind_cpu(int cpu)
++{
++	processor_t p = PROCESSOR_NULL;
++
++	if (cpu >= 0) {
++		p = cpu_to_processor(cpu);
++		if (p == PROCESSOR_NULL) {
++			return -1;
++		}
++	}
++	thread_bind(p);
++	thread_block(THREAD_CONTINUE_NULL);
++	return 0;
++}
 diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
 index d7a25f2..1789bec 100644
 --- a/osfmk/arm64/sweet_early.h
@@ -17950,3 +18917,90 @@ index cfeb976..15aac23 100644
  
  /* GICv3 register definitions; see GICv3 spec (Arm IHI 0069G) */
  #define GICD_CTLR                 0x0
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index 91376bf..7d2a444 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1503,6 +1503,22 @@ mac_vnode_check_getextattr(vfs_context_t ctx, struct vnode *vp,
+ 	return error;
+ }
+ 
++/* topaz fix170: the audio device (TopazAudio.cpp) is open to every process, sandboxed or not */
++extern int topaz_audio_major __attribute__((weak));
++static inline int
++topaz_mac_exempt(struct vnode *vp)
++{
++	return vp != NULL && &topaz_audio_major != NULL && topaz_audio_major >= 0 && vnode_vtype(vp) == VCHR &&
++	       major(vnode_specrdev(vp)) == topaz_audio_major;
++}
++
++static inline int
++topaz_mac_exempt_name(const char *n, size_t len)
++{
++	return n != NULL && ((len == 13 && strncmp(n, "redwood-audio", 13) == 0) ||
++	       (len == 11 && strncmp(n, "topaz-audio", 11) == 0));
++}
++
+ int
+ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
+ {
+@@ -1516,6 +1532,9 @@ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -1633,6 +1652,9 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (cnp != NULL && topaz_mac_exempt_name(cnp->cn_nameptr, (size_t)cnp->cn_namelen)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -1655,6 +1677,9 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -1678,6 +1703,9 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -2040,6 +2068,9 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+@@ -2112,6 +2143,9 @@ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+ 	}
+ #endif
+ 	cred = vfs_context_ucred(ctx);
++	if (topaz_mac_exempt(vp)) {
++		return 0;
++	}
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}

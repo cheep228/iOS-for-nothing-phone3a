@@ -4,7 +4,7 @@
 # from the WebUI ("Установить дуалбут") using the user's own boot_<slot>
 # and /data/volcano/iosroot.img extents after a verified backup.
 SKIPUNZIP=0
-ui_print "- iOS Switch v3.7 (ТОЛЬКО ДЛЯ KERNELSU / SukiSU)"
+ui_print "- iOS Switch v4.1 (ТОЛЬКО ДЛЯ KERNELSU / SukiSU)"
 if [ "${KSU:-}" != "true" ] && [ ! -d /data/adb/ksu ] && [ ! -x /data/adb/ksud ]; then
 	abort "! Этот модуль работает ТОЛЬКО в KernelSU / SukiSU (Magisk не поддерживается)!"
 fi
